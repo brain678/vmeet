@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import Image from 'next/image';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { useRouter } from 'next/navigation';
 import { cn } from '@/lib/utils';
 import { BACKEND_URL } from '@/constants/config';
@@ -27,6 +27,7 @@ interface LecturerProfileCardProps {
 const LecturerProfileCard = ({ className }: LecturerProfileCardProps) => {
   const router = useRouter();
   const { user } = useUser();
+  const { getToken } = useAuth();
   const [lecturerData, setLecturerData] = useState<LecturerData | null>(null);
   const [loading, setLoading] = useState(true);
   const [imageError, setImageError] = useState(false);
@@ -40,7 +41,12 @@ const LecturerProfileCard = ({ className }: LecturerProfileCardProps) => {
 
       try {
         setLoading(true);
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         
         if (!response.ok) {
           throw new Error('Failed to load lecturer profile');
@@ -64,7 +70,7 @@ const LecturerProfileCard = ({ className }: LecturerProfileCardProps) => {
     };
 
     fetchLecturerData();
-  }, [user?.id, user?.firstName, user?.emailAddresses, user?.imageUrl]);
+  }, [user?.id, user?.firstName, user?.emailAddresses, user?.imageUrl, getToken]);
 
   if (loading) {
     return (

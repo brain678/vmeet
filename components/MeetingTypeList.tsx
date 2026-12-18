@@ -6,7 +6,7 @@ import { useRouter } from 'next/navigation';
 import HomeCard from './HomeCard';
 import MeetingModal from './MeetingModal';
 import { Call, useStreamVideoClient } from '@stream-io/video-react-sdk';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { Textarea } from './ui/textarea';
 import ReactDatePicker from 'react-datepicker';
 import { useToast } from './ui/use-toast';
@@ -90,6 +90,7 @@ const MeetingTypeList = () => {
   const [activityRecords, setActivityRecords] = useState<ActivityRecord[]>([]);
   const client = useStreamVideoClient();
   const { user } = useUser();
+  const { getToken } = useAuth();
   const { toast } = useToast();
 
   // Fetch user data and role when component mounts
@@ -103,7 +104,12 @@ const MeetingTypeList = () => {
       try {
         setError(null);
         setLoading(true);
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         
         if (!response.ok) {
           const error = await response.json();
@@ -136,7 +142,7 @@ const MeetingTypeList = () => {
     };
 
     fetchUserData();
-  }, [user?.id, toast]);
+  }, [user?.id, toast, getToken]);
 
   useEffect(() => {
     const fetchActivityRecords = async () => {
@@ -146,7 +152,12 @@ const MeetingTypeList = () => {
       }
 
       try {
-        const response = await fetch(`${BACKEND_URL}/get-attendance-records?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-attendance-records`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (!response.ok) {
           setActivityRecords([]);
           return;
@@ -161,7 +172,7 @@ const MeetingTypeList = () => {
     };
 
     fetchActivityRecords();
-  }, [user?.id]);
+  }, [user?.id, getToken]);
 
   const createMeeting = async () => {
     if (!client || !user) {

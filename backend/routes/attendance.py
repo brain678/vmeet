@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Depends
 from fastapi.responses import FileResponse
 import os
 import glob
@@ -6,6 +6,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from database import db
+from clerk_auth import get_current_user_id
 from attendance_utils import count_present_attendance, increment_session_attendee_count
 import logging
 import random
@@ -24,7 +25,6 @@ class LocationData(BaseModel):
     longitude: float
 
 class GeofenceSession(BaseModel):
-    hostId: str
     latitude: float
     longitude: float
     timeLimit: Optional[int] = None
@@ -43,7 +43,6 @@ class AttendanceMarkRequest(BaseModel):
     level: str
 
 class CourseAttendanceMarkRequest(BaseModel):
-    userId: str
     courseCode: str
     latitude: float
     longitude: float
@@ -76,8 +75,15 @@ def calculate_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
     return distance
 
 @router.post("/start-geofence-session")
-async def start_geofence_session(session_data: GeofenceSession):
+async def start_geofence_session(
+    session_data: GeofenceSession,
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
+        lecturer = db.users.find_one({"userId": current_user_id})
+        if not lecturer or lecturer.get("role") != "lecturer":
+            raise HTTPException(status_code=403, detail="Only lecturers can start attendance sessions")
+
         # Generate unique session ID and 4-digit code
         session_id = f"geo-{int(time.time())}"
         session_code = generate_session_code()
@@ -87,7 +93,7 @@ async def start_geofence_session(session_data: GeofenceSession):
         session = {
             "sessionId": session_id,
             "sessionCode": session_code,
-            "hostId": session_data.hostId,
+            "hostId": current_user_id,
             "classTitle": session_data.classTitle,
             "courseCode": session_data.courseCode,  # Save the course code!
             "latitude": session_data.latitude,
@@ -112,9 +118,11 @@ async def start_geofence_session(session_data: GeofenceSession):
             "classTitle": session_data.classTitle
         }
         
-    except Exception as e:
-        logger.error(f"Error starting geofence session: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error starting geofence session")
+        raise HTTPException(status_code=500, detail="Unable to start attendance session")
 
 @router.post("/mark-attendance")
 def mark_attendance(request: AttendanceMarkRequest):
@@ -353,15 +361,15 @@ async def download_attendance(sessionId: str, userId: str):
         return HTTPException(status_code=500, detail=f"Failed to generate attendance report: {str(e)}")
 
 @router.post("/end-attendance-session")
-async def end_attendance_session(request: Request):
+async def end_attendance_session(request: Request, current_user_id: str = Depends(get_current_user_id)):
     try:
         data = await request.json()
         session_id = data.get("sessionId")
-        user_id = data.get("userId")
+        user_id = current_user_id
         
         logger.info(f"[end-attendance-session] Received request: sessionId={session_id}, userId={user_id}")
         
-        if not session_id or not user_id:
+        if not session_id:
             logger.error(f"[end-attendance-session] Missing required fields")
             raise HTTPException(status_code=400, detail="Missing required fields")
 
@@ -474,7 +482,7 @@ async def end_attendance_session(request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/get-active-session")
-async def get_active_session(code: str):
+async def get_active_session(code: str, current_user_id: str = Depends(get_current_user_id)):
     try:
         # Find active session with this code
         session = db.sessions.find_one({
@@ -498,10 +506,10 @@ async def get_active_session(code: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/get-student-details")
-async def get_student_details(userId: str):
+async def get_student_details(current_user_id: str = Depends(get_current_user_id)):
     try:
         # Get user details from database
-        user = db.users.find_one({"userId": userId})
+        user = db.users.find_one({"userId": current_user_id})
         if not user:
             raise HTTPException(status_code=404, detail={"status": "error", "message": "Student not found"})
             
@@ -527,7 +535,7 @@ async def get_student_details(userId: str):
         )
 
 @router.get("/get-session-status")
-async def get_session_status(sessionId: str):
+async def get_session_status(sessionId: str, current_user_id: str = Depends(get_current_user_id)):
     try:
         session = db.sessions.find_one({"sessionId": sessionId})
         if not session:
@@ -572,19 +580,22 @@ async def get_session_status(sessionId: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/get-lecturer-active-session")
-async def get_lecturer_active_session(userId: str):
+async def get_lecturer_active_session(current_user_id: str = Depends(get_current_user_id)):
     """Get active session for a lecturer if one exists"""
     try:
+        lecturer = db.users.find_one({"userId": current_user_id})
+        if not lecturer or lecturer.get("role") != "lecturer":
+            raise HTTPException(status_code=403, detail="Only lecturers can view active sessions")
         # Find active session for this lecturer
         active_session = db.sessions.find_one({
-            "hostId": userId,
+            "hostId": current_user_id,
             "status": "active"
         })
         
         if not active_session:
             return {"session": None}
         
-        logger.info(f"Found active session for lecturer {userId}: {active_session.get('sessionId')}")
+        logger.info(f"Found active session for lecturer {current_user_id}: {active_session.get('sessionId')}")
         
         return {
             "session": {
@@ -594,13 +605,18 @@ async def get_lecturer_active_session(userId: str):
                 "attendeeCount": active_session.get("attendeeCount", 0)
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error getting lecturer active session: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/check-attendance-status")
-async def check_attendance_status(userId: str, sessionId: str):
+async def check_attendance_status(sessionId: str, current_user_id: str = Depends(get_current_user_id)):
     try:
+        student = db.users.find_one({"userId": current_user_id, "role": "student"})
+        if not student:
+            raise HTTPException(status_code=403, detail="Only students can check attendance status")
         # Check if session exists and is active
         session = db.sessions.find_one({
             "sessionId": sessionId,
@@ -617,7 +633,7 @@ async def check_attendance_status(userId: str, sessionId: str):
         # Check if student has marked attendance
         attendance = db.attendance.find_one({
             "sessionId": sessionId,
-            "userId": userId
+            "userId": current_user_id
         })
 
         return {
@@ -626,44 +642,41 @@ async def check_attendance_status(userId: str, sessionId: str):
             "message": "Attendance already marked" if attendance else "Attendance not yet marked",
             "timestamp": attendance["timestamp"] if attendance else None
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error checking attendance status: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/get-session-course-code")
-async def get_session_course_code(sessionId: str):
-    """Get the course code for a geofence session"""
+async def get_session_course_code(
+    sessionId: str,
+    current_user_id: str = Depends(get_current_user_id)
+):
+    """Get the course code for a lecturer-owned geofence session."""
     try:
-        # Find the session
-        session = db.sessions.find_one({
-            "sessionId": sessionId
-        })
-        
+        session = db.sessions.find_one({"sessionId": sessionId})
+
         if not session:
-            return {
-                "status": "error",
-                "message": "Session not found",
-                "code": None,
-                "courseCode": None
-            }
-        
-        # Return the course code from the session
-        courseCode = session.get("courseCode") or session.get("code")
-        
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        if session.get("hostId") != current_user_id:
+            raise HTTPException(status_code=403, detail="Not authorized to access this session")
+
+        course_code = session.get("courseCode") or session.get("code")
+
         return {
             "status": "success",
-            "code": courseCode,
-            "courseCode": courseCode,
+            "code": course_code,
+            "courseCode": course_code,
             "sessionId": sessionId
         }
-    except Exception as e:
-        logger.error(f"Error getting session course code: {str(e)}")
-        return {
-            "status": "error",
-            "message": str(e),
-            "code": None,
-            "courseCode": None
-        }
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error getting session course code")
+        raise HTTPException(status_code=500, detail="Unable to retrieve session course code")
+
 
 # Test coordinates
 LECTURER_TEST_COORDS = {
@@ -703,7 +716,7 @@ async def test_coordinates():
     }
 
 @router.get("/get-student-courses")
-async def get_student_courses(userId: str):
+async def get_student_courses(current_user_id: str = Depends(get_current_user_id)):
     """
     Get all courses the student registered for, with active session status.
     
@@ -722,12 +735,12 @@ async def get_student_courses(userId: str):
     try:
         from bson import ObjectId
         
-        logger.info(f"[get-student-courses] Starting for userId: {userId}")
+        logger.info(f"[get-student-courses] Starting for userId: {current_user_id}")
         
         # Get student details
-        student = db.users.find_one({"userId": userId, "role": "student"})
+        student = db.users.find_one({"userId": current_user_id, "role": "student"})
         if not student:
-            logger.warning(f"[get-student-courses] Student not found for userId: {userId}")
+            logger.warning(f"[get-student-courses] Student not found for userId: {current_user_id}")
             raise HTTPException(status_code=404, detail="Student not found")
         
         logger.info(f"[get-student-courses] Found student: {student.get('name')}")
@@ -833,7 +846,7 @@ async def get_student_courses(userId: str):
             
             courses_response.append(course_data)
         
-        logger.info(f"[get-student-courses] Returning {len(courses_response)} courses for student {userId}")
+        logger.info(f"[get-student-courses] Returning {len(courses_response)} courses for student {current_user_id}")
         
         return {
             "status": "success",
@@ -849,15 +862,18 @@ async def get_student_courses(userId: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/mark-attendance-by-course")
-def mark_attendance_by_course(request: CourseAttendanceMarkRequest):
+def mark_attendance_by_course(
+    request: CourseAttendanceMarkRequest,
+    current_user_id: str = Depends(get_current_user_id)
+):
     """Mark attendance by selecting a course (replaces code entry)"""
     try:
-        user_id = request.userId
+        user_id = current_user_id
         course_code = request.courseCode
         latitude = request.latitude
         longitude = request.longitude
         
-        if not all([user_id, course_code, latitude is not None, longitude is not None]):
+        if not all([course_code, latitude is not None, longitude is not None]):
             raise HTTPException(status_code=400, detail="Missing required fields")
         
         # Get student details
@@ -869,6 +885,29 @@ def mark_attendance_by_course(request: CourseAttendanceMarkRequest):
         if student.get("isRestricted", False):
             raise HTTPException(status_code=403, detail="Your account has been restricted. Please contact an administrator.")
         
+        # Verify that the student is registered for this course.
+        from bson import ObjectId
+
+        enrolled = False
+        for course_id in student.get("courses", []):
+            course = None
+
+            if isinstance(course_id, str) and len(course_id) == 24:
+                try:
+                    course = db.courses.find_one({"_id": ObjectId(course_id)})
+                except Exception:
+                    pass
+
+            if not course:
+                course = db.courses.find_one({"code": course_id})
+
+            if course and course.get("code") == course_code:
+                enrolled = True
+                break
+
+        if not enrolled:
+            raise HTTPException(status_code=403, detail="You are not registered for this course")
+
         # Find active session for this course
         session = db.sessions.find_one({
             "courseCode": course_code,
@@ -937,7 +976,7 @@ def mark_attendance_by_course(request: CourseAttendanceMarkRequest):
 
 
 @router.get("/get-session-attendance")
-async def get_session_attendance(sessionId: str):
+async def get_session_attendance(sessionId: str, current_user_id: str = Depends(get_current_user_id)):
     """
     Get real-time attendance records for a session
     """
@@ -947,6 +986,8 @@ async def get_session_attendance(sessionId: str):
             raise HTTPException(status_code=404, detail="Session not found")
         
         # Fetch all attendance records for this session, sorted by timestamp (newest first)
+        if session.get("hostId") != current_user_id:
+            raise HTTPException(status_code=403, detail="Not authorized to view attendance")
         attendance_records = list(db.attendance.find(
             {"sessionId": sessionId}
         ).sort("timestamp", -1).limit(100))  # Limit to last 100 records for performance

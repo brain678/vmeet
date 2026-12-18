@@ -11,8 +11,11 @@ import { ChakraProvider } from "@/providers/ChakraProvider";
 const inter = Inter({ subsets: ["latin"] });
 
 export const metadata: Metadata = {
-  title: "Virtual_class",
-  description: "Student Class App",
+  title: {
+    default: "VMeet",
+    template: "%s | VMeet",
+  },
+  description: "VMeet - Virtual Classroom and Smart Attendance System",
 };
 
 export default function RootLayout({

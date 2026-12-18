@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import Image from 'next/image';
 import { motion } from 'framer-motion';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import MeetingTypeList from '@/components/MeetingTypeList';
 import DashboardOnboardingTour from '@/components/DashboardOnboardingTour';
 import { useRouter } from 'next/navigation';
@@ -14,6 +14,7 @@ const Home = () => {
   const now = new Date();
   const router = useRouter();
   const { user } = useUser();
+  const { getToken } = useAuth();
   const [timeState, setTimeState] = useState({
     time: now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
     date: new Intl.DateTimeFormat('en-US', { dateStyle: 'full' }).format(now)
@@ -98,7 +99,12 @@ const Home = () => {
   useEffect(() => {
     const checkUserRole = async () => {
       try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user?.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const data = await response.json();
         setIsLecturer(data.role === 'lecturer');
         setDisplayName(typeof data.name === 'string' && data.name.trim() ? data.name.trim() : null);
@@ -124,7 +130,7 @@ const Home = () => {
       setDisplayName(null);
       setIsRoleLoaded(false);
     }
-  }, [user?.id]);
+  }, [user?.id, getToken]);
 
   useEffect(() => {
     const checkOnboardingStatus = async () => {
@@ -135,7 +141,12 @@ const Home = () => {
       }
 
       try {
-        const response = await fetch(`${BACKEND_URL}/onboarding-status?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/onboarding-status`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (!response.ok) {
           setNeedsOnboarding(false);
           return;
@@ -152,7 +163,7 @@ const Home = () => {
     };
 
     checkOnboardingStatus();
-  }, [user?.id]);
+  }, [user?.id, getToken]);
 
   const completeOnboarding = async () => {
     if (!user?.id) {
@@ -161,12 +172,15 @@ const Home = () => {
     }
 
     try {
+      const token = await getToken();
+      if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
       await fetch(`${BACKEND_URL}/complete-onboarding`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ userId: user.id }),
       });
     } catch (error) {
       console.error('Error completing onboarding:', error);
@@ -189,8 +203,12 @@ const Home = () => {
       }
 
       try {
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
         const schedulesResponse = await fetch(
-          `${BACKEND_URL}/${isLecturer ? 'lecturer-schedules?lecturerId' : 'student-schedules?studentId'}=${user.id}`
+          `${BACKEND_URL}/${isLecturer ? 'lecturer-schedules' : 'student-schedules'}`,
+          { headers: { Authorization: `Bearer ${token}` } }
         );
 
         const schedulesPayload = schedulesResponse.ok ? await schedulesResponse.json() : {};
@@ -233,7 +251,7 @@ const Home = () => {
     }, 150);
 
     return () => window.clearTimeout(timer);
-  }, [user?.id, isLecturer, isRoleLoaded]);
+  }, [user?.id, isLecturer, isRoleLoaded, getToken]);
 
   return (
     <section className="min-h-screen px-5 pb-10 pt-16 text-[#18121F] sm:px-8 lg:px-12">

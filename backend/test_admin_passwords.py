@@ -6,7 +6,7 @@ from admin_passwords import hash_password, verify_password
 
 class AdminPasswordTests(unittest.TestCase):
     def test_new_hash_uses_salt_and_verifies(self):
-        password = "a-long-test-password-2026"
+        password = "unit-test-password-not-for-real-use"
         first_hash = hash_password(password)
         second_hash = hash_password(password)
 
@@ -16,7 +16,7 @@ class AdminPasswordTests(unittest.TestCase):
         self.assertFalse(verify_password("wrong-password", first_hash))
 
     def test_legacy_sha256_hash_remains_valid(self):
-        password = "legacy-password"
+        password = "legacy-test-password-not-for-real-use"
         legacy_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
 
         self.assertTrue(verify_password(password, legacy_hash))

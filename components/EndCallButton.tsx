@@ -6,10 +6,42 @@ import { useRouter } from 'next/navigation';
 import { toast } from '@/components/ui/use-toast';
 import { ToastAction } from '@/components/ui/toast';
 import { AttendanceData } from '@/types/attendance';
+import { useAuth } from '@clerk/nextjs';
 
 const EndCallButton = () => {
   const call = useCall();
   const router = useRouter();
+  const { getToken } = useAuth();
+
+  const handleDownloadReport = async (downloadUrl: string) => {
+    try {
+      const token = await getToken();
+      if (!token) throw new Error('Authentication token unavailable.');
+
+      const response = await fetch(`${backendUrl}${downloadUrl}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (!response.ok) throw new Error('Failed to download attendance report.');
+
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = 'attendance-report.xlsx';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch (error) {
+      console.error('[EndCall] Report download failed:', error);
+      toast({
+        title: 'Download failed',
+        description: error instanceof Error ? error.message : 'Unable to download report.',
+        variant: 'destructive',
+      });
+    }
+  };
   const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000';
 
   if (!call)
@@ -36,11 +68,17 @@ const EndCallButton = () => {
         console.log('[EndCall] Stopping active attendance session:', currentSessionId);
 
         // Stop the attendance session first
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
         const endResponse = await fetch(
           `${backendUrl}/end-attendance-session`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
             body: JSON.stringify({ sessionId: currentSessionId }),
           },
         );
@@ -66,7 +104,7 @@ const EndCallButton = () => {
                 <ToastAction 
                   altText="Download attendance report" 
                   onClick={() => {
-                    window.open(`${backendUrl}${endData.downloadUrl}`, "_blank");
+                    handleDownloadReport(endData.downloadUrl!);
                   }}
                 >
                   Download Report

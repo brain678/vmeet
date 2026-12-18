@@ -1,6 +1,6 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
 import Webcam from "react-webcam";
-import { useUser } from "@clerk/nextjs";
+import { useAuth, useUser } from "@clerk/nextjs";
 import { BACKEND_URL } from '@/constants/config';
 
 export default function AttendancePanel({ sessionId }) {
@@ -13,7 +13,23 @@ export default function AttendancePanel({ sessionId }) {
   const [hasReferenceImage, setHasReferenceImage] = useState(false);
   const [checkingStatus, setCheckingStatus] = useState(false);
   const { user } = useUser();
+  const { getToken } = useAuth();
   const userId = user?.id;
+
+  const fetchWithAuth = useCallback(async (url, options = {}) => {
+    const token = await getToken();
+    if (!token) {
+      throw new Error("Authentication token unavailable. Please sign in again.");
+    }
+
+    return fetch(url, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  }, [getToken]);
   useEffect(() => {
     const checkStatus = async () => {
       if (!userId || !sessionId) {
@@ -30,12 +46,11 @@ export default function AttendancePanel({ sessionId }) {
       setCheckingStatus(true);
       setMessage("Checking status...");
       
-      try {        // Check if reference image exists
+      try {
+        // Check if reference image exists
         console.log("[AttendancePanel] Checking reference image...");
         try {
-          const refImageResponse = await fetch(
-            `${BACKEND_URL}/check-reference-image?userId=${userId}`
-          );
+          const refImageResponse = await fetchWithAuth(`${BACKEND_URL}/check-reference-image?userId=${userId}`);
           const refImageData = await refImageResponse.json();
           console.log("[AttendancePanel] Reference image response:", refImageData);
           
@@ -56,9 +71,10 @@ export default function AttendancePanel({ sessionId }) {
         }
 
         // Check if session is active
-        const sessionResponse = await fetch(
+        const sessionResponse = await fetchWithAuth(
           `${BACKEND_URL}/get-session-status?sessionId=${sessionId}`
-        );        const sessionData = await sessionResponse.json();
+        );
+        const sessionData = await sessionResponse.json();
         console.log("[AttendancePanel] Session status response:", sessionData);
         
         if (!sessionResponse.ok) {
@@ -78,9 +94,7 @@ export default function AttendancePanel({ sessionId }) {
         }
 
         // Check if already marked attendance
-        const attendanceResponse = await fetch(
-          `${BACKEND_URL}/get-attendance-status?userId=${userId}&sessionId=${sessionId}`
-        );
+        const attendanceResponse = await fetchWithAuth(`${BACKEND_URL}/get-attendance-status?userId=${userId}&sessionId=${sessionId}`);
         const attendanceData = await attendanceResponse.json();
         console.log("[AttendancePanel] Attendance status response:", attendanceData);
         
@@ -107,7 +121,7 @@ export default function AttendancePanel({ sessionId }) {
     return () => {
       clearInterval(intervalId);
     };
-  }, [userId, sessionId]);
+  }, [userId, sessionId, fetchWithAuth]);
 
   useEffect(() => {
     const checkSessionStatus = async () => {
@@ -115,9 +129,7 @@ export default function AttendancePanel({ sessionId }) {
       
       try {
         setCheckingStatus(true);
-        const sessionResponse = await fetch(
-          `${BACKEND_URL}/get-session-status?sessionId=${sessionId}`
-        );
+        const sessionResponse = await fetchWithAuth(`${BACKEND_URL}/get-session-status?sessionId=${sessionId}`);
         const sessionData = await sessionResponse.json();
         
         if (sessionResponse.ok) {
@@ -128,9 +140,7 @@ export default function AttendancePanel({ sessionId }) {
           }
           
           // Check if student has already marked attendance
-          const attendanceResponse = await fetch(
-            `${BACKEND_URL}/check-attendance-status?userId=${userId}&sessionId=${sessionId}`
-          );
+          const attendanceResponse = await fetchWithAuth(`${BACKEND_URL}/check-attendance-status?sessionId=${sessionId}`);
           const attendanceData = await attendanceResponse.json();
           
           if (attendanceResponse.ok) {
@@ -155,7 +165,7 @@ export default function AttendancePanel({ sessionId }) {
     const intervalId = setInterval(checkSessionStatus, 30000);
 
     return () => clearInterval(intervalId);
-  }, [userId, sessionId]);
+  }, [userId, sessionId, fetchWithAuth]);
 
   const captureImage = () => {
     const imageSrc = webcamRef.current.getScreenshot({
@@ -203,9 +213,7 @@ export default function AttendancePanel({ sessionId }) {
     try {
       // Double-check session status
       console.log("[AttendancePanel] Checking session status:", sessionId);
-      const sessionResponse = await fetch(
-        `${BACKEND_URL}/get-session-status?sessionId=${sessionId}`
-      );
+      const sessionResponse = await fetchWithAuth(`${BACKEND_URL}/get-session-status?sessionId=${sessionId}`);
       const sessionData = await sessionResponse.json();
       console.log("[AttendancePanel] Session status response:", sessionData);
       
@@ -219,13 +227,12 @@ export default function AttendancePanel({ sessionId }) {
 
       // Create form data
       const formData = new FormData();
-      formData.append("userId", userId);
       formData.append("sessionId", sessionId);
       formData.append("file", blob, "verify.jpg");
 
       // Send for verification
       console.log("[AttendancePanel] Sending verification request");
-      const verifyResponse = await fetch(`${BACKEND_URL}/verify-face`, {
+      const verifyResponse = await fetchWithAuth(`${BACKEND_URL}/verify-face`, {
         method: "POST",
         body: formData,
       });

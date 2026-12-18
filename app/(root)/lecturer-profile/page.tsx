@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, type ChangeEvent, type FormEvent } from 'react';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { useRouter } from 'next/navigation';
 import Loader from '@/components/Loader';
 import { Input } from '@/components/ui/input';
@@ -37,6 +37,7 @@ interface AvailableCourse {
 
 export default function LecturerProfilePage() {
   const { user } = useUser();
+  const { getToken } = useAuth();
   const router = useRouter();
   const { toast } = useToast();
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -65,7 +66,12 @@ export default function LecturerProfilePage() {
       if (!user?.id) return;
 
       try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (!response.ok) {
           throw new Error('Failed to load profile data');
         }
@@ -85,7 +91,9 @@ export default function LecturerProfilePage() {
 
         // Fetch full course details
         let coursesData = userData.courses || [];
-        const courseDetailsResponse = await fetch(`${BACKEND_URL}/get-lecturer-courses?userId=${user.id}`);
+        const courseDetailsResponse = await fetch(`${BACKEND_URL}/get-lecturer-courses`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (courseDetailsResponse.ok) {
           const courseDetails = await courseDetailsResponse.json();
           if (courseDetails.status === 'success') {
@@ -145,7 +153,7 @@ export default function LecturerProfilePage() {
     };
 
     loadProfile();
-  }, [user?.id, router, toast]);
+  }, [user?.id, router, toast, getToken]);
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const selectedFile = e.target.files?.[0];
@@ -230,11 +238,18 @@ export default function LecturerProfilePage() {
       setIsUploadingPhoto(true);
       setMessage("Uploading profile photo...");
       const formDataToSend = new FormData();
-      formDataToSend.append('userId', user.id);
       formDataToSend.append('file', file);
+
+      const token = await getToken();
+      if (!token) {
+        throw new Error('Authentication token unavailable. Please sign in again.');
+      }
 
       const response = await fetch(`${BACKEND_URL}/upload-profile-image`, {
         method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
         body: formDataToSend,
       });
 
@@ -299,10 +314,14 @@ export default function LecturerProfilePage() {
     setMessage("Updating courses...");
 
     try {
+      const token = await getToken();
+      if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
       const response = await fetch(`${BACKEND_URL}/update-lecturer-courses`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           userId: user.id,
@@ -360,10 +379,14 @@ export default function LecturerProfilePage() {
     setMessage("Updating your profile...");
 
     try {
+      const token = await getToken();
+      if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
       const response = await fetch(`${BACKEND_URL}/update-lecturer-profile`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           userId: user.id,

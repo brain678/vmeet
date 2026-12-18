@@ -1,19 +1,19 @@
 "use client";
 import React, { useState, useRef } from "react";
 import Webcam from "react-webcam";
-import { useUser } from "@clerk/nextjs";
+import { useAuth, useUser } from "@clerk/nextjs";
 import { BACKEND_URL } from '@/constants/config';
 import { AlertCircle } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 
 interface FaceVerificationPanelProps {
   onVerified: () => void;
-  sessionId: string;
 }
 
-const FaceVerificationPanel: React.FC<FaceVerificationPanelProps> = ({ onVerified, sessionId }) => {
+const FaceVerificationPanel: React.FC<FaceVerificationPanelProps> = ({ onVerified }) => {
   const webcamRef = useRef<any>(null);
   const { user } = useUser();
+  const { getToken } = useAuth();
   const [message, setMessage] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
@@ -24,7 +24,12 @@ const FaceVerificationPanel: React.FC<FaceVerificationPanelProps> = ({ onVerifie
     const checkReference = async () => {
       if (!user?.id) return;
       try {
-        const res = await fetch(`${BACKEND_URL}/check-reference-image?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error("Authentication token unavailable. Please sign in again.");
+
+        const res = await fetch(`${BACKEND_URL}/check-reference-image`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const data = await res.json();
         setHasReferenceImage(data.exists);
         if (!data.exists) {
@@ -36,7 +41,7 @@ const FaceVerificationPanel: React.FC<FaceVerificationPanelProps> = ({ onVerifie
       }
     };
     checkReference();
-  }, [user?.id]);
+  }, [user?.id, getToken]);
 
   const captureImage = () => {
     if (webcamRef.current) {
@@ -61,16 +66,14 @@ const FaceVerificationPanel: React.FC<FaceVerificationPanelProps> = ({ onVerifie
       const blob = await response.blob();
       if (!blob || blob.size === 0) throw new Error('Captured image is empty');
       const formData = new FormData();
-      formData.append("userId", user.id);
       formData.append("file", blob, "verify.jpg");
-      let endpoint = `${BACKEND_URL}/verify-face`;
-      if (!sessionId || sessionId.trim() === "") {
-        endpoint = `${BACKEND_URL}/verify-face-no-session`;
-      } else {
-        formData.append("sessionId", sessionId);
-      }
+      const endpoint = `${BACKEND_URL}/verify-face`;
+      const token = await getToken();
+      if (!token) throw new Error("Authentication token unavailable. Please sign in again.");
+
       const verifyResponse = await fetch(endpoint, {
         method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
         body: formData,
       });
       if (!verifyResponse.ok) {

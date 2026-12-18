@@ -242,7 +242,7 @@ export interface AdminSessionAttendee {
   attendanceStatus: 'present' | 'absent' | string;
 }
 
-async function adminApiCall<T>(endpoint: string, method = 'GET'): Promise<T> {
+async function adminApiCall<T>(endpoint: string, method = 'GET', body?: unknown): Promise<T> {
   const storedAdmin = localStorage.getItem('admin');
   const admin = storedAdmin ? JSON.parse(storedAdmin) : null;
   if (!admin?.token) throw new Error('Admin session expired. Please log in again.');
@@ -253,11 +253,23 @@ async function adminApiCall<T>(endpoint: string, method = 'GET'): Promise<T> {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${admin.token}`,
     },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const data = await response.json();
   if (!response.ok) throw new ApiError(response.status, data);
   return data as T;
 }
+
+export const adminUsersAPI = {
+  list: (params: string) =>
+    adminApiCall<{ status: string; data: any[]; total: number }>(`/get-all-users?${params}`),
+  detail: (userId: string) =>
+    adminApiCall<any>(`/admin/users/${encodeURIComponent(userId)}`),
+  restrict: (userId: string, restrict: boolean) =>
+    adminApiCall<{ status: string; message: string }>('/admin/restrict-user', 'POST', { userId, restrict }),
+  delete: (userId: string) =>
+    adminApiCall<{ status: string; message: string }>('/admin/delete-user', 'POST', { userId }),
+};
 
 export const adminSessionsAPI = {
   verify: () => adminApiCall<{ status: string; admin: { id: string; email: string; name: string; role: string } }>('/admin/verify'),

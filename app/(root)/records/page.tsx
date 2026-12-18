@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { useRouter } from 'next/navigation';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -29,6 +29,7 @@ interface AttendanceRecord {
 export default function RecordsPage() {
   const router = useRouter();
   const { user } = useUser();
+  const { getToken } = useAuth();
   const { toast } = useToast();
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [filteredRecords, setFilteredRecords] = useState<AttendanceRecord[]>([]);
@@ -41,7 +42,12 @@ export default function RecordsPage() {
     const checkUserRole = async () => {
       if (!user?.id) return;
         try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const userData = await response.json();
         
         if (userData.role !== 'lecturer') {
@@ -57,8 +63,14 @@ export default function RecordsPage() {
     };
 
     const fetchRecords = async () => {
-      if (!user?.id) return;      try {
-        const response = await fetch(`${BACKEND_URL}/get-attendance-records?userId=${user.id}`);
+      if (!user?.id) return;
+      try {
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-attendance-records`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         
         if (!response.ok) {
           throw new Error('Failed to fetch attendance records');
@@ -72,7 +84,12 @@ export default function RecordsPage() {
             if (record.sessionId.startsWith('geo-')) {
               try {
                 const courseResponse = await fetch(
-                  `${BACKEND_URL}/get-session-course-code?sessionId=${record.sessionId}`
+                  `${BACKEND_URL}/get-session-course-code?sessionId=${encodeURIComponent(record.sessionId)}`,
+                  {
+                    headers: {
+                      Authorization: `Bearer ${token}`,
+                    },
+                  }
                 );
                 if (courseResponse.ok) {
                   const courseData = await courseResponse.json();
@@ -116,7 +133,7 @@ export default function RecordsPage() {
     };
 
     checkUserRole();
-  }, [user?.id, router, toast]);
+  }, [user?.id, router, toast, getToken]);
   useEffect(() => {
     if (filter === 'all') {
       setFilteredRecords(records);
@@ -139,12 +156,16 @@ export default function RecordsPage() {
       setDownloading(sessionId);
       
       // Add a timestamp to prevent caching
+      const token = await getToken();
+      if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
       const response = await fetch(
-        `${BACKEND_URL}/download-attendance?sessionId=${sessionId}&userId=${user.id}&t=${Date.now()}`,
+        `${BACKEND_URL}/download-attendance/${encodeURIComponent(sessionId)}?t=${Date.now()}`,
         {
           method: 'GET',
           headers: {
-            'Accept': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            'Accept': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            Authorization: `Bearer ${token}`,
           },
           cache: 'no-store'
         }
@@ -202,15 +223,16 @@ export default function RecordsPage() {
     try {
       setDeleting(sessionId);
       
+      const token = await getToken();
+      if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
       const response = await fetch(`${BACKEND_URL}/delete-attendance`, {
-        method: 'POST', // <-- change from 'DELETE' to 'POST'
+        method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          sessionId,
-          userId: user.id
-        })
+        body: JSON.stringify({ sessionId })
       });
 
       if (!response.ok) {

@@ -8,9 +8,10 @@ import traceback
 import random
 import requests
 import cv2
-from fastapi import FastAPI, UploadFile, Form, HTTPException, Request, Response, Query
+from fastapi import FastAPI, UploadFile, Form, HTTPException, Request, Response, Query, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from starlette.background import BackgroundTask
 from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone
 from openpyxl import Workbook
@@ -20,6 +21,8 @@ from pymongo.errors import DuplicateKeyError
 from bson import ObjectId
 from gridfs import GridFS
 from database import db
+from clerk_auth import get_current_user_id
+from admin_auth import get_admin_session
 from attendance_utils import (
     count_present_attendance,
     increment_session_attendee_count,
@@ -34,9 +37,17 @@ from routes.courses import router as courses_router
 from routes.schedule import router as schedule_router
 from scheduler import initialize_scheduler
 
-from fastapi import FastAPI
 
 app = FastAPI()
+
+
+def require_admin(request: Request):
+    authorization = request.headers.get("Authorization", "")
+    token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
+    admin = get_admin_session(db.admins, token)
+    if not admin:
+        raise HTTPException(status_code=401, detail="Admin authentication required")
+    return admin
 
 
 def has_embedding(val) -> bool:
@@ -53,136 +64,15 @@ def has_embedding(val) -> bool:
     except Exception:
         return True
 
-@app.post("/start-geofence-session")
-async def start_geofence_session(request: Request):
-    try:
-        data = await request.json()
-        host_id = data.get("hostId")
-        latitude = data.get("latitude")
-        longitude = data.get("longitude")
-        time_limit = data.get("timeLimit")
-        course_code = data.get("courseCode")
-
-        if not host_id or latitude is None or longitude is None or not course_code:
-            raise HTTPException(status_code=400, detail="Missing required fields")
-
-        # Generate unique session ID and 4-digit code
-        session_id = f"geo-{int(time.time())}"
-        session_code = "{:04d}".format(random.randint(0, 9999))
-        nigeria_time = datetime.utcnow().replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=1)))
-
-        session = {
-            "sessionId": session_id,
-            "sessionCode": session_code,
-            "hostId": host_id,
-            "courseCode": course_code,
-            "latitude": latitude,
-            "longitude": longitude,
-            "radius": 100,  # Changed from 200 to 100 meters
-            "status": "active",
-            "isActive": True,
-            "startTime": nigeria_time.isoformat(),
-            "attendeeCount": 0,
-            "created_at": nigeria_time.isoformat(),  # Use nigeria_time for created_at
-            "createdAt": nigeria_time.isoformat()  # Include both formats for compatibility
-        }
-        
-        if time_limit is not None and str(time_limit).strip() != '':
-            try:
-                session["timeLimit"] = int(time_limit)
-            except Exception as e:
-                logger.error(f"Invalid timeLimit value: {time_limit} | Error: {e}")
-                
-        logger.info(f"Creating new session with data: {session}")
-        db.sessions.insert_one(session)
-        
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": "success",
-                "sessionId": session_id,
-                "sessionCode": session_code,
-                "courseCode": course_code
-            }
-        )
-    except Exception as e:
-        logger.error(f"Error starting geofence session: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
 # --- PATCH: Enforce time limit in get-session-status ---
 # (No duplicate definition; keep only one get_session_status endpoint)
 
-def add_verify_face_no_session(app):
-    @app.post("/verify-face-no-session")
-    async def verify_face_no_session(userId: str = Form(...), file: UploadFile = Form(...)):
-        try:
-            # Read uploaded verification image into memory
-            image_bytes = await file.read()
-
-            # Retrieve reference image record
-            def get_reference_image():
-                return db.fs.find_one({"filename": f"ref_{userId}.jpg"})
-
-            ref_file = db.retry_operation(get_reference_image)
-            if not ref_file:
-                return JSONResponse(status_code=404, content={"status": "error", "reason": "reference_missing", "message": "Reference image not found"})
-
-            # Prefer cached embedding on user document
-            user_doc = db.users.find_one({"userId": userId})
-            fv = get_face_verifier()
-
-            ref_embedding = None
-            import time as _time
-            if user_doc and has_embedding(user_doc.get("faceEmbedding")):
-                ref_embedding = user_doc.get("faceEmbedding")
-            else:
-                # Read reference bytes from GridFS and compute embedding in-memory
-                ref_bytes = db.fs.get(ref_file._id).read()
-                _start_ref = _time.perf_counter()
-                ref_embedding = fv.get_embedding_from_image_bytes(ref_bytes)
-                _ref_time = (_time.perf_counter() - _start_ref) * 1000.0
-                logger.info(f"verify_face_no_session: reference embedding time: {_ref_time:.1f}ms for user {userId}")
-                # Cache embedding back to user document
-                if ref_embedding is not None:
-                    try:
-                        db.users.update_one({"userId": userId}, {"$set": {"faceEmbedding": ref_embedding}})
-                        logger.info(f"verify_face_no_session: cached reference embedding for user {userId}")
-                    except Exception as _e:
-                        logger.warning(f"verify_face_no_session: failed to cache reference embedding for user {userId}: {_e}")
-
-            _start_verify = _time.perf_counter()
-            verify_embedding = fv.get_embedding_from_image_bytes(image_bytes)
-            _verify_time = (_time.perf_counter() - _start_verify) * 1000.0
-            logger.info(f"verify_face_no_session: verification embedding time: {_verify_time:.1f}ms for user {userId}")
-            if ref_embedding is None or verify_embedding is None:
-                try:
-                    ref_present = has_embedding(ref_embedding)
-                    verify_present = has_embedding(verify_embedding)
-                except Exception:
-                    ref_present = ref_embedding is not None
-                    verify_present = verify_embedding is not None
-                logger.warning(f"verify_face_no_session: ref_embedding_present={ref_present}, verify_embedding_present={verify_present}")
-                return JSONResponse(status_code=400, content={"status": "error", "reason": "no_face_detected", "message": "No face detected in one of the images"})
-
-            cosine_threshold = float(os.getenv('FACE_COSINE_THRESHOLD', '0.4'))
-            comparison = fv.compare_embeddings(ref_embedding, verify_embedding, cosine_threshold=cosine_threshold)
-            if comparison.get("match"):
-                return JSONResponse(status_code=200, content={"status": "success", "message": "Face verified successfully"})
-            else:
-                return JSONResponse(status_code=401, content={"status": "error", "reason": "identity_mismatch", "message": "Face does not match reference image"})
-
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Error in verify_face_no_session: {str(e)}")
-            logger.error(traceback.format_exc())
-            return JSONResponse(status_code=500, content={"status": "error", "reason": "internal_error", "message": f"Error verifying face: {str(e)}"})
 
 import time
 from fastapi import FastAPI, UploadFile, Form, HTTPException, Request, Response, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from starlette.background import BackgroundTask
 from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone
 from openpyxl import Workbook
@@ -247,18 +137,18 @@ def delete_clerk_user(clerk_user_id: str) -> bool:
         logger.error(f"Exception deleting Clerk user {clerk_user_id}: {str(e)}")
         return False
 
-app = FastAPI()
-app = FastAPI()
 
-add_verify_face_no_session(app)
+
 
 # Configure CORS
+# Configure CORS using explicitly permitted frontend origins
 allowed_origins = [
-    "https://vmeetnew.vercel.app",  # Add your Vercel domain here
-    "http://192.168.0.118:3000",    # Add your LAN IP for frontend
-    "http://192.168.0.114:3000",    # Add other LAN IPs if needed
-    "https://cool-snapper-hip.ngrok-free.app",  # Your static ngrok HTTPS domain
-    "*"  # Allow all origins for development (remove in production)
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:3000,http://localhost:3001"
+    ).split(",")
+    if origin.strip()
 ]
 
 app.add_middleware(
@@ -269,47 +159,60 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+
 # Create uploads directory if it doesn't exist
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# Initialize session scheduler on startup
+# Manage background scheduler tasks
 @app.on_event("startup")
 async def startup_event():
-    """Initialize background schedulers for automatic session management"""
+    """Initialize background schedulers."""
+    app.state.background_tasks = []
+
     try:
         scheduler = initialize_scheduler()
+
         if scheduler:
-            logger.info("Background session scheduler initialized on startup")
+            logger.info("Background session scheduler initialized")
         else:
-            logger.warning("Failed to initialize session scheduler")
-        
-        # Start auto-scheduler for automatically starting scheduled sessions
-        try:
-            asyncio.create_task(auto_start_scheduled_sessions())
-            logger.info("Auto-start scheduler for scheduled sessions initialized")
-        except Exception as e:
-            logger.error(f"Error starting auto-scheduler: {str(e)}")
-        
-        # Start auto-complete scheduler for automatically ending sessions when time limit expires
-        try:
-            asyncio.create_task(auto_complete_sessions())
-            logger.info("Auto-complete scheduler for session time limits initialized")
-        except Exception as e:
-            logger.error(f"Error starting auto-complete scheduler: {str(e)}")
-    except Exception as e:
-        logger.error(f"Error during startup scheduler initialization: {str(e)}")
+            logger.warning("Session scheduler returned no instance")
+
+        # Automatically start scheduled classes
+        auto_start_task = start_auto_scheduler()
+        app.state.background_tasks.append(auto_start_task)
+
+        # Automatically complete expired classes
+        auto_complete_task = asyncio.create_task(
+            auto_complete_sessions()
+        )
+        app.state.background_tasks.append(auto_complete_task)
+
+        logger.info("All background tasks initialized")
+
+    except Exception:
+        logger.exception("Error initializing background schedulers")
+
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    """Clean up scheduler on shutdown"""
+    """Stop background tasks and schedulers cleanly."""
+
+    tasks = getattr(app.state, "background_tasks", [])
+
+    for task in tasks:
+        task.cancel()
+
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     try:
         from scheduler import SessionScheduler
-        scheduler = SessionScheduler()
-        scheduler.stop()
-        logger.info("Session scheduler stopped on shutdown")
-    except Exception as e:
-        logger.error(f"Error during shutdown: {str(e)}")
+        SessionScheduler().stop()
+        logger.info("Session scheduler stopped")
+    except Exception:
+        logger.exception("Error stopping session scheduler")
 
 @app.get("/")
 async def health_check():
@@ -327,17 +230,14 @@ async def health_check():
 
 @app.post("/upload-profile-image")
 async def upload_profile_image(
-    userId: str = Form(...),
-    file: UploadFile = Form(...)
+    file: UploadFile = Form(...),
+    current_user_id: str = Depends(get_current_user_id)
 ):
     """Store a lecturer/student profile photo without running face-verification checks."""
-    logger.info(f"Received profile image upload request for user: {userId}")
+    logger.info(f"Received profile image upload request for user: {current_user_id}")
 
     try:
-        if not userId:
-            raise HTTPException(status_code=400, detail="User ID is required")
-
-        if not file.content_type.startswith('image/'):
+        if not (file.content_type or '').startswith('image/'):
             raise HTTPException(status_code=400, detail="File must be an image")
 
         image_bytes = await file.read()
@@ -347,24 +247,25 @@ async def upload_profile_image(
 
         def update_user():
             return db.users.update_one(
-                {"userId": userId},
+                {"userId": current_user_id},
                 {"$set": {
                     "profilePicture": data_url,
                     "lastProfilePicUpdate": datetime.utcnow(),
                     "lastUpdated": datetime.utcnow()
-                }},
-                upsert=True
+                }}
             )
 
         result = db.retry_operation(update_user)
-        logger.info(f"Profile photo stored for user {userId}: modified={result.modified_count}, upserted={result.upserted_id is not None}")
+        if result.matched_count == 0:
+            raise HTTPException(status_code=404, detail="User profile not found")
+        logger.info(f"Profile photo stored for user {current_user_id}: modified={result.modified_count}, upserted={result.upserted_id is not None}")
 
         return JSONResponse(
             status_code=200,
             content={
                 "status": "success",
                 "message": "Profile photo uploaded successfully",
-                "userId": userId,
+                "userId": current_user_id,
                 "profilePicture": data_url
             }
         )
@@ -386,22 +287,22 @@ async def upload_profile_image(
 
 @app.post("/upload-face-image")
 async def upload_face_image(
-    userId: str = Form(...),
     name: str = Form(""),
     matric: str = Form(""),
     department: str = Form(""),
-    file: UploadFile = Form(...)
+    file: UploadFile = Form(...),
+    current_user_id: str = Depends(get_current_user_id)
 ):
-    logger.info(f"Received face image upload request for user: {userId}")
+    logger.info(f"Received face image upload request for user: {current_user_id}")
     face_verifier = get_face_verifier()
     
     try:
         # Validate required input
-        if not userId:
+        if not current_user_id:
             raise HTTPException(status_code=400, detail="User ID is required")
             
         # Validate file type
-        if not file.content_type.startswith('image/'):
+        if not (file.content_type or '').startswith('image/'):
             raise HTTPException(status_code=400, detail="File must be an image")
 
         # Read uploaded image into memory (avoid disk I/O)
@@ -435,7 +336,7 @@ async def upload_face_image(
             _start_up_emb = _time.perf_counter()
             embedding = face_verifier.get_embedding_from_image_bytes(image_bytes)
             _emb_time = (_time.perf_counter() - _start_up_emb) * 1000.0
-            logger.info(f"upload_face_image: embedding extraction time: {_emb_time:.1f}ms for user {userId}")
+            logger.info(f"upload_face_image: embedding extraction time: {_emb_time:.1f}ms for user {current_user_id}")
             if embedding is None:
                 logger.warning("upload_face_image: embedding could not be computed for reference image")
         except Exception as e:
@@ -443,12 +344,12 @@ async def upload_face_image(
             embedding = None
         def store_in_gridfs():
             # Remove old image from GridFS if exists
-            for old in db.fs.find({"filename": f"ref_{userId}.jpg"}):
+            for old in db.fs.find({"filename": f"ref_{current_user_id}.jpg"}):
                 db.fs.delete(old._id)
 
             # Store new image in GridFS using in-memory bytes
             bio = io.BytesIO(image_bytes)
-            file_id = db.fs.put(bio, filename=f"ref_{userId}.jpg", userId=userId, uploadedAt=datetime.utcnow())
+            file_id = db.fs.put(bio, filename=f"ref_{current_user_id}.jpg", userId=current_user_id, uploadedAt=datetime.utcnow())
             stored_file = db.fs.find_one({"_id": file_id})
             if not stored_file:
                 raise Exception("Failed to verify stored image")
@@ -460,12 +361,10 @@ async def upload_face_image(
         # Save user info to MongoDB with verification metadata
         def update_user():
             update_doc = {
-                "userId": userId,
+                "userId": current_user_id,
                 "name": name,
                 "matric": matric,
                 "department": department,
-                "role": "student",
-                "registeredAt": datetime.utcnow(),
                 "lastUpdated": datetime.utcnow(),
                 "hasReferenceImage": True,
                 "faceVerification": {
@@ -480,7 +379,7 @@ async def upload_face_image(
                 update_doc["faceEmbedding"] = embedding
 
             return db.users.update_one(
-                {"userId": userId},
+                {"userId": current_user_id},
                 {"$set": update_doc},
                 upsert=True
             )
@@ -493,7 +392,7 @@ async def upload_face_image(
             content={
                 "status": "success",
                 "message": "Face image verified and uploaded successfully",
-                "userId": userId,
+                "userId": current_user_id,
                 "name": name,
                 "verification": {
                     "confidence": confidence,
@@ -521,25 +420,15 @@ async def upload_face_image(
         pass
 
 @app.post("/verify-face")
-async def verify_face(userId: str = Form(...), sessionId: str = Form(...), file: UploadFile = Form(...)):
+async def verify_face(
+    file: UploadFile = Form(...),
+    current_user_id: str = Depends(get_current_user_id)
+):
+    userId = current_user_id
     ref_path = None
+    temp_file = None
     
     try:
-        # First verify session is active
-        def get_session():
-            return db.sessions.find_one({
-                "sessionId": sessionId,
-                "status": "active",
-                "isActive": True
-            })
-        
-        session = db.retry_operation(get_session)
-        if not session:
-            raise HTTPException(
-                status_code=400,
-                detail="Attendance session is not active or has ended"
-            )
-
         # Read uploaded verification image into memory (avoid disk I/O)
         image_bytes = await file.read()
 
@@ -568,6 +457,8 @@ async def verify_face(userId: str = Form(...), sessionId: str = Form(...), file:
         user_info = db.retry_operation(get_user_info)
         if not user_info:
             raise HTTPException(status_code=404, detail="User information not found")
+        if user_info.get("role") != "student":
+            raise HTTPException(status_code=403, detail="Only student accounts can mark attendance")
         ref_encoding = None
         if has_embedding(user_info.get("faceEmbedding")):
             logger.debug("verify_face: using cached faceEmbedding from user document")
@@ -620,48 +511,15 @@ async def verify_face(userId: str = Form(...), sessionId: str = Form(...), file:
                 content={"status": "error", "reason": "identity_mismatch", "message": "Face verification failed. Identity does not match reference."}
             )
 
-        # user_info was retrieved earlier (and validated); reuse it here
-
-        # Record attendance with timezone handling
-        nigeria_time = datetime.utcnow().replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=1)))
-        attendance_record = {
-            "userId": userId,
-            "name": user_info.get("name", ""),
-            "matric": user_info.get("matric", ""),
-            "department": user_info.get("department", ""),
-            "sessionId": sessionId,
-            "attendanceStatus": "present",
-            "timestamp": nigeria_time.isoformat(),
-            "created_at": datetime.utcnow(),
-            "face_distance": float(face_distance),
-            "verified": True,
-            "device_info": "web"
-        }
-
-        # Save attendance record with retry and update session
-        def save_attendance():
-            # Insert attendance record
-            try:
-                result = db.attendance.insert_one(attendance_record)
-            except DuplicateKeyError:
-                raise HTTPException(status_code=400, detail="Attendance already marked for this session")
-            if not result.inserted_id:
-                raise Exception("Failed to save attendance record")
-                
-            # Update session with new attendee count
-            increment_session_attendee_count(db, sessionId)
-                
-            return result
-
-        result = db.retry_operation(save_attendance)
-        
-        logger.info(f"Successfully recorded attendance for user {userId} in session {sessionId}")
+        logger.info(
+            f"Face verification successful for user {userId}; attendance not yet recorded"
+        )
         return JSONResponse(
             status_code=200,
             content={
                 "status": "success",
-                "message": "Attendance marked successfully",
-                "timestamp": nigeria_time.isoformat()
+                "message": "Face verified successfully",
+                "face_distance": float(face_distance)
             }
         )
 
@@ -685,18 +543,21 @@ async def verify_face(userId: str = Form(...), sessionId: str = Form(...), file:
                     logger.error(f"Error removing temporary file {temp_path}: {str(e)}")
 
 @app.post("/create-attendance-session")
-async def create_attendance_session(request: Request):
+async def create_attendance_session(
+    request: Request,
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
         data = await request.json()
         session_id = data.get("sessionId")
-        host_id = data.get("hostId")
+        host_id = current_user_id
         class_title = data.get("classTitle")
 
         # Input validation
-        if not all([session_id, host_id]):
+        if not session_id:
             return JSONResponse(
                 status_code=400,
-                content={"detail": "Missing required fields: sessionId or hostId"}
+                content={"detail": "Missing required field: sessionId"}
             )
 
         # Get host info with retry
@@ -774,7 +635,7 @@ async def create_attendance_session(request: Request):
         )
 
 @app.get("/download-attendance/{session_id}")
-async def download_attendance(session_id: str):
+async def download_attendance(session_id: str, current_user_id: str = Depends(get_current_user_id)):
     temp_file = None
     try:
         logger.info(f"Fetching attendance records for session: {session_id}")
@@ -790,6 +651,12 @@ async def download_attendance(session_id: str):
                     "status": "error",
                     "message": "Session not found"
                 }
+            )
+
+        if session.get("hostId") != current_user_id:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "You are not authorized to download this attendance report"}
             )        # Get all records with retry mechanism
         def get_records():
             return list(db.attendance.find(
@@ -891,7 +758,8 @@ async def download_attendance(session_id: str):
         return FileResponse(
             temp_file,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            filename=filename
+            filename=filename,
+            background=BackgroundTask(os.remove, temp_file)
         )
     
     except Exception as e:
@@ -904,17 +772,15 @@ async def download_attendance(session_id: str):
                 "detail": f"Error generating attendance report: {str(e)}"
             }
         )
-    finally:
-        # Clean up temporary file
-        if temp_file and os.path.exists(temp_file):
-            try:
-                os.remove(temp_file)
-            except Exception as e:
-                logger.error(f"Error removing temporary file: {str(e)}")
-
 @app.get("/attendance/{session_id}")
-async def get_attendance(session_id: str):
+async def get_attendance(session_id: str, current_user_id: str = Depends(get_current_user_id)):
     try:
+        session = db.sessions.find_one({"sessionId": session_id})
+        if not session:
+            return JSONResponse(status_code=404, content={"detail": "Session not found"})
+        if session.get("hostId") != current_user_id:
+            return JSONResponse(status_code=403, content={"detail": "You are not authorized to view these attendance records"})
+
         logger.info(f"Fetching attendance records for session: {session_id}")
         # Get all records for this session ordered by timestamp
         records = list(db.attendance.find(
@@ -969,8 +835,100 @@ async def get_attendance(session_id: str):
             }
         )
 
+@app.get("/admin/users/{user_id}")
+async def get_admin_user_details(user_id: str, request: Request):
+    require_admin(request)
+    try:
+        user = db.retry_operation(lambda: db.users.find_one({"userId": user_id}))
+        if not user:
+            return JSONResponse(
+                status_code=404,
+                content={"status": "error", "detail": "User not found"}
+            )
+
+        registered_at = user.get("registeredAt")
+        last_updated = user.get("lastUpdated")
+        last_courses_update = user.get("lastCoursesUpdate")
+
+        has_face_image = db.fs.exists({"filename": f"ref_{user_id}.jpg"})
+        courses_data = []
+
+        for course_id in user.get("courses", []):
+            course_filter = (
+                {"_id": ObjectId(course_id)}
+                if isinstance(course_id, str) and len(course_id) == 24
+                else {"_id": course_id}
+            )
+            course = db.courses.find_one(course_filter)
+            if course:
+                courses_data.append({
+                    "_id": str(course.get("_id", "")),
+                    "code": course.get("code", ""),
+                    "title": course.get("title", "")
+                })
+
+        role_data = {}
+        if user.get("role") == "student":
+            attendance_records = db.get_student_attendance(user_id)
+            is_registered = user.get("isRegistered", False)
+            role_data = {
+                "attendanceCount": sum(
+                    1 for record in attendance_records
+                    if record.get("attendanceStatus", "present") == "present"
+                ),
+                "matricNumber": user.get("matricNumber", "") or user.get("matric", ""),
+                "department": user.get("department", ""),
+                "level": user.get("level", ""),
+                "isRegistered": is_registered,
+                "registrationComplete": is_registered and has_face_image,
+                "hasReferenceImage": has_face_image
+            }
+        elif user.get("role") == "lecturer":
+            active_sessions = db.get_lecturer_sessions(user_id, include_inactive=False)
+            all_sessions = db.get_lecturer_sessions(user_id, include_inactive=True)
+            role_data = {
+                "activeSessions": len(active_sessions),
+                "totalSessions": len(all_sessions),
+                "department": user.get("department", ""),
+                "isRegistered": True
+            }
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "success",
+                "role": user.get("role"),
+                "name": user.get("name", ""),
+                "email": user.get("email", ""),
+                "matricNumber": user.get("matricNumber", ""),
+                "department": user.get("department", ""),
+                "level": user.get("level", ""),
+                "courses": courses_data,
+                "registeredAt": registered_at.isoformat() if registered_at else None,
+                "lastUpdated": last_updated.isoformat() if last_updated else None,
+                "lastProfilePicUpdate": last_updated.isoformat() if last_updated else None,
+                "profilePicture": user.get("profilePicture") or user.get("imageUrl") or "",
+                "lastCoursesUpdate": last_courses_update.isoformat() if last_courses_update else None,
+                "roleData": role_data,
+                "isRegistered": user.get("isRegistered", False),
+                "_id": str(user.get("_id", "")),
+                "userId": user.get("userId", ""),
+                "isRestricted": user.get("isRestricted", False),
+                "onboardingCompleted": user.get("onboardingCompleted", True)
+            }
+        )
+    except Exception as e:
+        logger.error(f"Error retrieving admin user details: {str(e)}")
+        logger.error(traceback.format_exc())
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "detail": "Error retrieving user details"}
+        )
+
+
 @app.get("/get-user-role")
-async def get_user_role(userId: str):
+async def get_user_role(current_user_id: str = Depends(get_current_user_id)):
+    userId = current_user_id
     try:
         def get_user():
             return db.users.find_one({"userId": userId})
@@ -1069,14 +1027,10 @@ async def get_user_role(userId: str):
 
 
 @app.get("/onboarding-status")
-async def get_onboarding_status(userId: str):
+async def get_onboarding_status(current_user_id: str = Depends(get_current_user_id)):
     """Return whether a user should see first-time onboarding."""
     try:
-        if not userId:
-            return JSONResponse(
-                status_code=400,
-                content={"status": "error", "detail": "Missing userId"}
-            )
+        userId = current_user_id
 
         def get_user():
             return db.users.find_one({"userId": userId})
@@ -1111,21 +1065,12 @@ async def get_onboarding_status(userId: str):
 
 
 @app.post("/complete-onboarding")
-async def complete_onboarding(request: Request):
+async def complete_onboarding(current_user_id: str = Depends(get_current_user_id)):
     """Mark first-time onboarding as completed for a user."""
     try:
-        data = await request.json()
-        user_id = data.get("userId")
-
-        if not user_id:
-            return JSONResponse(
-                status_code=400,
-                content={"status": "error", "detail": "Missing userId"}
-            )
-
         def mark_complete():
             return db.users.update_one(
-                {"userId": user_id},
+                {"userId": current_user_id},
                 {
                     "$set": {
                         "onboardingCompleted": True,
@@ -2015,17 +1960,23 @@ async def update_lecturer_courses(request: Request):
         )
 
 @app.get("/check-reference-image")
-async def check_reference_image(userId: str):
+async def check_reference_image(
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
-        logger.info(f"Checking reference image for user: {userId}")
-        
-        # Check if user has a reference image in GridFS
-        ref_file = db.fs.find_one({"filename": f"ref_{userId}.jpg"})
+        logger.info(f"Checking reference image for user: {current_user_id}")
+
+        ref_file = db.fs.find_one({
+            "filename": f"ref_{current_user_id}.jpg"
+        })
         exists = ref_file is not None
-        
-        logger.info(f"Reference image {'found' if exists else 'not found'} for user {userId}")
+
+        logger.info(
+            f"Reference image {'found' if exists else 'not found'} "
+            f"for user {current_user_id}"
+        )
         return {"exists": exists}
-        
+
     except Exception as e:
         logger.error(f"Error checking reference image: {str(e)}")
         logger.error(traceback.format_exc())
@@ -2216,20 +2167,9 @@ async def get_session_status(sessionId: str):
         )
 
 @app.post("/check-role-selection")
-async def check_role_selection(request: Request):
+async def check_role_selection(current_user_id: str = Depends(get_current_user_id)):
+    user_id = current_user_id
     try:
-        data = await request.json()
-        user_id = data.get("userId")
-        
-        if not user_id:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "error",
-                    "detail": "Missing user ID"
-                }
-            )
-
         # Check if user already has a role
         def get_user():
             return db.users.find_one({"userId": user_id})
@@ -2291,13 +2231,13 @@ async def check_role_selection(request: Request):
 # Global handler for all OPTIONS requests to support CORS preflight
 # --- NEW ENDPOINT: Delete attendance session and records ---
 @app.post("/delete-attendance")
-async def delete_attendance(request: Request):
+async def delete_attendance(request: Request, current_user_id: str = Depends(get_current_user_id)):
     try:
         data = await request.json()
         session_id = data.get("sessionId")
-        user_id = data.get("userId")
-        if not session_id or not user_id:
-            return JSONResponse(status_code=400, content={"status": "error", "detail": "Missing sessionId or userId"})
+        user_id = current_user_id
+        if not session_id:
+            return JSONResponse(status_code=400, content={"status": "error", "detail": "Missing sessionId"})
 
         # Check user is lecturer and host of session
         user = db.users.find_one({"userId": user_id})
@@ -2325,15 +2265,7 @@ async def delete_attendance(request: Request):
         logger.error(f"Error deleting attendance: {str(e)}")
         logger.error(traceback.format_exc())
         return JSONResponse(status_code=500, content={"status": "error", "detail": f"Error deleting attendance: {str(e)}"})
-@app.options("/{rest_of_path:path}")
-async def preflight_handler(rest_of_path: str, request: Request):
-    # Allow all CORS preflight requests
-    return PlainTextResponse("", status_code=204, headers={
-        "Access-Control-Allow-Origin": request.headers.get("origin", "*"),
-        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": request.headers.get("access-control-request-headers", "*"),
-        "Access-Control-Allow-Credentials": "true"
-    })
+
 
 app.include_router(attendance_router, tags=["attendance"])
 app.include_router(admin_sessions_router, tags=["admin", "sessions"])
@@ -2345,7 +2277,10 @@ from fastapi import Query
 from datetime import datetime, timedelta
 
 @app.get("/session-stats")
-async def session_stats(sessionId: str = Query(...)):
+async def session_stats(
+    sessionId: str = Query(...),
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
         # Get session info first
         session = db.sessions.find_one({"sessionId": sessionId})
@@ -2355,6 +2290,12 @@ async def session_stats(sessionId: str = Query(...)):
                 "recentStudents": [],
                 "message": "Session not found"
             }
+
+        if session.get("hostId") != current_user_id:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "You are not authorized to view these session statistics"}
+            )
 
         # Count active students
         active_students = count_present_attendance(db, sessionId)
@@ -2392,7 +2333,8 @@ async def session_stats(sessionId: str = Query(...)):
 # ===== ADMIN USER MANAGEMENT ENDPOINTS =====
 
 @app.get("/get-all-users")
-async def get_all_users(skip: int = 0, limit: int = 10, role: str = None, search: str = None):
+async def get_all_users(request: Request, skip: int = 0, limit: int = 10, role: str = None, search: str = None):
+    require_admin(request)
     try:
         query = {}
         
@@ -2467,6 +2409,7 @@ async def get_all_users(skip: int = 0, limit: int = 10, role: str = None, search
 
 @app.post("/admin/restrict-user")
 async def restrict_user(request: Request):
+    require_admin(request)
     try:
         data = await request.json()
         user_id = data.get("userId")
@@ -2530,6 +2473,7 @@ async def restrict_user(request: Request):
 
 @app.post("/admin/delete-user")
 async def delete_user(request: Request):
+    require_admin(request)
     try:
         data = await request.json()
         user_id = data.get("userId")

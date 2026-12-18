@@ -1,6 +1,6 @@
 "use client";
 import { useRouter } from 'next/navigation';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { useState, useEffect, type FormEvent } from 'react';
 import { BACKEND_URL } from '@/constants/config';
 import FaceCheckModule from '@/components/FaceCheckModule';
@@ -45,6 +45,7 @@ const steps = [
 const StudentRegistration = () => {
   const router = useRouter();
   const { user } = useUser();
+  const { getToken } = useAuth();
   const [loading, setLoading] = useState<boolean>(false);
   const [progress, setProgress] = useState<number>(0);
   const [message, setMessage] = useState<string>("");
@@ -67,7 +68,12 @@ const StudentRegistration = () => {
       if (!user?.id) return;
 
       try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const userData = await response.json();
         setStudentData(userData);
 
@@ -106,7 +112,12 @@ const StudentRegistration = () => {
       if (!user?.id) return;
 
       try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const userData = await response.json();
 
         if (userData.role === 'student') {
@@ -280,13 +291,17 @@ const StudentRegistration = () => {
       // Show the correct action in console logs
       console.log(`[${isUpdating ? 'Update' : 'Registration'}] Starting...`);
       const imageFormData = new FormData();
-      imageFormData.append('userId', user?.id || '');
       imageFormData.append('name', formData.name);
       imageFormData.append('matric', formData.matricNumber);
       imageFormData.append('department', formData.department);
-      imageFormData.append('file', file);      console.log(`[${isUpdating ? 'Update' : 'Registration'}] Uploading face image...`);
+      imageFormData.append('file', file);
+      console.log(`[${isUpdating ? 'Update' : 'Registration'}] Uploading face image...`);
+      const imageToken = await getToken();
+      if (!imageToken) throw new Error('Authentication token unavailable. Please sign in again.');
+
       const imageResponse = await fetch(`${BACKEND_URL}/upload-face-image`, {
         method: 'POST',
+        headers: { Authorization: `Bearer ${imageToken}` },
         body: imageFormData,
       });
 
@@ -302,10 +317,14 @@ const StudentRegistration = () => {
       setProgress(70);
       setMessage(isUpdating ? 'Updating your profile... 70%' : 'Processing your registration... 70%');
 
+      const registrationToken = await getToken();
+      if (!registrationToken) throw new Error('Authentication token unavailable. Please sign in again.');
+
       const registrationResponse = await fetch(`${BACKEND_URL}/register-student`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${registrationToken}`,
         },
         body: JSON.stringify({
           userId: user?.id,

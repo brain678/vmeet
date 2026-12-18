@@ -3,7 +3,7 @@
 import Image from 'next/image';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { SignedIn, UserButton, useUser } from '@clerk/nextjs';
+import { SignedIn, UserButton, useAuth, useUser } from '@clerk/nextjs';
 import { useEffect, useState } from 'react';
 
 import { sidebarLinks, type SidebarLink } from '@/constants';
@@ -24,13 +24,19 @@ const navigationIcons: Record<SidebarLink['iconName'], LucideIcon> = {
 const Sidebar = () => {
   const pathname = usePathname();
   const { user } = useUser();
+  const { getToken } = useAuth();
   const [userRole, setUserRole] = useState<string | null>(null);
 
   useEffect(() => {
     const checkUserRole = async () => {
       if (!user?.id) return;
       try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const userData = await response.json();
         setUserRole(userData.role);
       } catch (error) {
@@ -39,7 +45,7 @@ const Sidebar = () => {
     };
 
     checkUserRole();
-  }, [user?.id]);
+  }, [user?.id, getToken]);
 
   // Filter links based on user role
   const filteredLinks = sidebarLinks.filter(link => 

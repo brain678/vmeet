@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { useRouter } from 'next/navigation';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { useState, useEffect } from 'react';
 import Image from 'next/image';
 import { motion } from 'framer-motion';
@@ -49,6 +49,7 @@ const lecturerSteps = [
 export default function RoleSelection() {
   const router = useRouter();
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
   const [loading, setLoading] = useState(false);
   const [isCheckingData, setIsCheckingData] = useState(true);
   const [error, setError] = useState<string>("");
@@ -84,6 +85,9 @@ export default function RoleSelection() {
       setError('');
       
       try {
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
         // First, initialize user in MongoDB if coming from Google OAuth
         const userEmail = user.emailAddresses?.[0]?.emailAddress;
         const userFullName = user.fullName || `${user.firstName || ''} ${user.lastName || ''}`.trim();
@@ -93,6 +97,7 @@ export default function RoleSelection() {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify({
               userId: user.id,
@@ -119,8 +124,8 @@ export default function RoleSelection() {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ userId: user.id }),
         });
         
         if (!response.ok) {
@@ -171,7 +176,7 @@ export default function RoleSelection() {
     return () => {
       cancelled = true;
     };
-  }, [isLoaded, user?.id, router]);
+  }, [isLoaded, user?.id, router, getToken]);
 
   // Fetch departments on mount
   useEffect(() => {
@@ -253,12 +258,15 @@ export default function RoleSelection() {
     setSelectedRole(selectedRole);
 
     try {
+      const token = await getToken();
+      if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
       const checkResponse = await fetch(`${BACKEND_URL}/check-role-selection`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ userId: user.id }),
       });
 
       const checkData: RoleCheckResponse = await checkResponse.json();
@@ -279,6 +287,7 @@ export default function RoleSelection() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           userId: user.id,
@@ -333,12 +342,15 @@ export default function RoleSelection() {
     setError('');
 
     try {
+      const token = await getToken();
+      if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
       const checkResponse = await fetch(`${BACKEND_URL}/check-role-selection`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ userId: user.id }),
       });
 
       const checkData: RoleCheckResponse = await checkResponse.json();
@@ -354,6 +366,7 @@ export default function RoleSelection() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           userId: user.id,

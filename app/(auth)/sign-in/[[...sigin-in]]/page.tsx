@@ -1,7 +1,7 @@
 'use client';
 
 import Image from 'next/image';
-import { SignIn, useUser } from '@clerk/nextjs';
+import { SignIn, useAuth, useUser } from '@clerk/nextjs';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { BACKEND_URL } from '@/constants/config';
@@ -9,6 +9,7 @@ import { BACKEND_URL } from '@/constants/config';
 export default function SiginInPage() {
   const router = useRouter();
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
   const [isCheckingAccount, setIsCheckingAccount] = useState(false);
 
   useEffect(() => {
@@ -19,10 +20,15 @@ export default function SiginInPage() {
     const checkAccount = async () => {
       setIsCheckingAccount(true);
       try {
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
         const response = await fetch(`${BACKEND_URL}/check-role-selection`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: user.id }),
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
         });
 
         if (!response.ok) {
@@ -49,7 +55,7 @@ export default function SiginInPage() {
     return () => {
       cancelled = true;
     };
-  }, [isLoaded, user, router]);
+  }, [isLoaded, user, router, getToken]);
 
   return (
     <main className="min-h-screen w-full overflow-x-hidden bg-[#FFFFFF] px-4 pb-10 pt-8 sm:px-8 sm:py-8 lg:px-10 lg:py-5">

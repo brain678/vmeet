@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, type ChangeEvent } from 'react';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { useRouter } from 'next/navigation';
 import { AlertCircle, Calendar, Clock, Info, Loader2, MapPin, Play, Trash2, Users } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '../../../components/ui/alert';
@@ -35,6 +35,22 @@ const FaceVerificationPanel = dynamic(() => import('../../../components/FaceVeri
 
 const PhysicalAttendancePage = () => {
   const { user } = useUser();
+  const { getToken } = useAuth();
+
+  const fetchWithAuth = async (url: string, options: Parameters<typeof fetch>[1] = {}) => {
+    const token = await getToken();
+    if (!token) {
+      throw new Error('Authentication token unavailable. Please sign in again.');
+    }
+
+    return fetch(url, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  };
   const { toast } = useToast();
   const router = useRouter();
   const [userRole, setUserRole] = useState<string | null>(null);
@@ -68,7 +84,7 @@ const PhysicalAttendancePage = () => {
   // Real-time attendance tracking
   const [showAttendanceViewer, setShowAttendanceViewer] = useState(false);
   const [realtimeAttendance, setRealtimeAttendance] = useState<Array<{studentId: string; studentName: string; timestamp: string; distance?: number}>>([]);
-  
+
   // Scheduler state
   const [activeTab, setActiveTab] = useState<'immediate' | 'scheduled'>('immediate');
   const [schedules, setSchedules] = useState({
@@ -92,15 +108,15 @@ const PhysicalAttendancePage = () => {
     const checkUserRole = async () => {
       if (!user?.id) return;
       try {
-        const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-user-role`);
         const data = await response.json();
         setUserRole(data.role);
-        
+
         // Fetch courses if user is a lecturer
         if (data.role === 'lecturer') {
           setLoadingCourses(true);
           try {
-            const coursesResponse = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-lecturer-courses?userId=${user.id}`);
+            const coursesResponse = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-lecturer-courses`);
             const coursesData = await coursesResponse.json();
             console.log('Courses fetched:', coursesData);
             if (coursesResponse.ok && coursesData.courses) {
@@ -113,7 +129,7 @@ const PhysicalAttendancePage = () => {
 
             // Check for existing active session
             try {
-              const sessionResponse = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-lecturer-active-session?userId=${user.id}`);
+              const sessionResponse = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-lecturer-active-session`);
               const sessionData = await sessionResponse.json();
               if (sessionResponse.ok && sessionData.session) {
                 console.log('Existing session found:', sessionData.session);
@@ -138,12 +154,16 @@ const PhysicalAttendancePage = () => {
     if (user?.id) {
       checkUserRole();
     }
-  }, [user?.id]);
+  }, [user?.id, getToken]);
 
   // Fetch student courses (for all students to see available sessions)
   useEffect(() => {
     if (!user?.id) return;
     if (userRole !== 'student') return; // Only fetch for students
+    if (!faceVerified) {
+      setLoadingStudentCourses(false);
+      return;
+    }
     if (attendanceMarked || selectedStudentCourse) {
       setLoadingStudentCourses(false);
       return;
@@ -152,10 +172,10 @@ const PhysicalAttendancePage = () => {
     let isMounted = true;
 
     const fetchStudentCourses = async () => {
-      if (!isMounted || attendanceMarked || selectedStudentCourse) return;
+      if (!isMounted || !faceVerified || attendanceMarked || selectedStudentCourse) return;
       setLoadingStudentCourses(true);
       try {
-        const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-student-courses?userId=${user.id}`);
+        const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-student-courses`);
         const data = await response.json();
         console.log('Student courses fetched:', data);
         if (!isMounted) return;
@@ -171,7 +191,7 @@ const PhysicalAttendancePage = () => {
         console.error('Error fetching student courses:', error);
         setStudentCourses([]);
       } finally {
-        if (isMounted && !attendanceMarked && !selectedStudentCourse) {
+        if (isMounted && faceVerified && !attendanceMarked && !selectedStudentCourse) {
           setLoadingStudentCourses(false);
         }
       }
@@ -191,7 +211,7 @@ const PhysicalAttendancePage = () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [userRole, user?.id, attendanceMarked, selectedStudentCourse]);
+  }, [userRole, user?.id, faceVerified, attendanceMarked, selectedStudentCourse, getToken]);
 
   // Add periodic stats update
   useEffect(() => {
@@ -199,7 +219,7 @@ const PhysicalAttendancePage = () => {
 
     const updateSessionStats = async () => {
       try {
-        const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/session-stats?sessionId=${sessionId}`);
+        const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/session-stats?sessionId=${sessionId}`);
         const data = await response.json();
         setActiveStudents(data.activeStudents || 0);
       } catch (error) {
@@ -211,7 +231,7 @@ const PhysicalAttendancePage = () => {
     const interval = setInterval(updateSessionStats, 10000);
     updateSessionStats(); // Initial update
     return () => clearInterval(interval);
-  }, [sessionId]);
+  }, [sessionId, getToken]);
 
   // Update session duration
   useEffect(() => {
@@ -259,7 +279,7 @@ const PhysicalAttendancePage = () => {
 
     const fetchRealtimeAttendance = async () => {
       try {
-        const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-session-attendance?sessionId=${sessionId}`);
+        const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-session-attendance?sessionId=${sessionId}`);
         if (response.ok) {
           const data = await response.json();
           setRealtimeAttendance(data.attendance || []);
@@ -274,7 +294,7 @@ const PhysicalAttendancePage = () => {
     const interval = setInterval(fetchRealtimeAttendance, 2000);
 
     return () => clearInterval(interval);
-  }, [sessionId, userRole, showAttendanceViewer]);
+  }, [sessionId, userRole, showAttendanceViewer, getToken]);
 
   // Update startAttendance to show combined dialog
   const startAttendance = async () => {
@@ -304,8 +324,8 @@ const PhysicalAttendancePage = () => {
 
     try {
       console.log('Ending existing session:', { sessionId: existingSession.sessionId, userId: user.id });
-      
-      const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/end-attendance-session`, {
+
+      const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/end-attendance-session`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -317,7 +337,7 @@ const PhysicalAttendancePage = () => {
       });
 
       console.log('End existing session response status:', response.status);
-      
+
       if (!response.ok) {
         const errorData = await response.json();
         throw new Error(errorData.detail || `Failed to end session: ${response.statusText}`);
@@ -325,7 +345,7 @@ const PhysicalAttendancePage = () => {
 
       const data = await response.json();
       console.log('End existing session response data:', data);
-      
+
       if (data.status === 'success') {
         setExistingSession(null);
         setShowExistingSessionDialog(false);
@@ -336,12 +356,12 @@ const PhysicalAttendancePage = () => {
           title: "Attendance Session Ended",
           description: `${data.recordCount} attendance records saved successfully.`,
           action: (
-            <ToastAction 
-              altText="Download attendance report" 
+            <ToastAction
+              altText="Download attendance report"
               onClick={async () => {
                 try {
-                  const response = await fetch(
-                    `${process.env.NEXT_PUBLIC_BACKEND_URL}/download-attendance?sessionId=${existingSession.sessionId}&userId=${user.id}`,
+                  const response = await fetchWithAuth(
+                    `${process.env.NEXT_PUBLIC_BACKEND_URL}/download-attendance/${encodeURIComponent(existingSession.sessionId)}`,
                     {
                       method: 'GET',
                       headers: {
@@ -415,7 +435,7 @@ const PhysicalAttendancePage = () => {
       });
       return;
     }
-    
+
     setShowStartAttendanceDialog(false);
     setLoading(true);
     setError(null);
@@ -424,13 +444,13 @@ const PhysicalAttendancePage = () => {
       const position = await getCurrentPosition();
       if (!position) return;
 
-      const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/start-geofence-session`, {
+      const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/start-geofence-session`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          hostId: user?.id,
+
           latitude: position.latitude,
           longitude: position.longitude,
           timeLimit: timeLimit && !isNaN(Number(timeLimit)) ? Number(timeLimit) : undefined,
@@ -468,8 +488,8 @@ const PhysicalAttendancePage = () => {
 
     try {
       console.log('Ending attendance session:', { sessionId, userId: user.id });
-      
-      const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/end-attendance-session`, {
+
+      const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/end-attendance-session`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -481,7 +501,7 @@ const PhysicalAttendancePage = () => {
       });
 
       console.log('End attendance response status:', response.status);
-      
+
       if (!response.ok) {
         const errorData = await response.json();
         throw new Error(errorData.detail || `Failed to end session: ${response.statusText}`);
@@ -489,7 +509,7 @@ const PhysicalAttendancePage = () => {
 
       const data = await response.json();
       console.log('End attendance response data:', data);
-      
+
       if (data.status === 'success') {
         setSessionId(null);
         setActiveCourseCode('');
@@ -503,12 +523,12 @@ const PhysicalAttendancePage = () => {
           title: "Attendance Session Ended",
           description: `${data.recordCount} attendance records saved successfully.`,
           action: (
-            <ToastAction 
-              altText="Download attendance report" 
+            <ToastAction
+              altText="Download attendance report"
               onClick={async () => {
                 try {
-                  const response = await fetch(
-                    `${process.env.NEXT_PUBLIC_BACKEND_URL}/download-attendance?sessionId=${sessionId}&userId=${user.id}`,
+                  const response = await fetchWithAuth(
+                    `${process.env.NEXT_PUBLIC_BACKEND_URL}/download-attendance/${encodeURIComponent(sessionId)}`,
                     {
                       method: 'GET',
                       headers: {
@@ -600,13 +620,12 @@ const PhysicalAttendancePage = () => {
       if (!position) return;
 
       // Mark attendance by course
-      const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/mark-attendance-by-course`, {
+      const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/mark-attendance-by-course`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          userId: user.id,
           courseCode: selectedStudentCourse,
           latitude: position.latitude,
           longitude: position.longitude
@@ -654,7 +673,7 @@ const PhysicalAttendancePage = () => {
           setError('Failed to get your location. Please enable location services.');
           reject(error);
         },
-        { 
+        {
           enableHighAccuracy: true,
           timeout: 10000,
           maximumAge: 0
@@ -669,7 +688,7 @@ const PhysicalAttendancePage = () => {
     const endedRef = { current: false };
     const checkSession = async () => {
       try {
-        const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-session-status?sessionId=${sessionId}`);
+        const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/get-session-status?sessionId=${sessionId}`);
         const data = await response.json();
         if (!response.ok || data.status !== 'active') {
           if (userRole === 'student') {
@@ -710,14 +729,14 @@ const PhysicalAttendancePage = () => {
     const intervalId = setInterval(checkSession, 1000); // Real-time: every 1 second
     checkSession(); // Initial check
     return () => clearInterval(intervalId);
-  }, [sessionId, userRole, sessionTimer, toast, user?.id]);
+  }, [sessionId, userRole, sessionTimer, toast, user?.id, getToken]);
 
   // Fetch scheduled sessions for lecturer
   const fetchScheduledSessions = async () => {
     if (!user?.id || userRole !== 'lecturer') return;
     try {
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_BACKEND_URL}/lecturer-schedules?lecturerId=${user.id}`
+      const response = await fetchWithAuth(
+        `${process.env.NEXT_PUBLIC_BACKEND_URL}/lecturer-schedules`
       );
       const data = await response.json();
       if (data.status === 'success') {
@@ -735,7 +754,7 @@ const PhysicalAttendancePage = () => {
       const interval = setInterval(fetchScheduledSessions, 30000); // Refresh every 30 seconds
       return () => clearInterval(interval);
     }
-  }, [user?.id, userRole]);
+  }, [user?.id, userRole, getToken]);
 
   // Handle create schedule
   const handleCreateSchedule = async () => {
@@ -753,7 +772,7 @@ const PhysicalAttendancePage = () => {
       // Get lecturer's current location
       let latitude: number | null = null;
       let longitude: number | null = null;
-      
+
       if (navigator.geolocation) {
         try {
           const position = await new Promise<{ coords: { latitude: number; longitude: number } }>((resolve, reject) => {
@@ -770,13 +789,12 @@ const PhysicalAttendancePage = () => {
         }
       }
 
-      const response = await fetch(
+      const response = await fetchWithAuth(
         `${process.env.NEXT_PUBLIC_BACKEND_URL}/schedule-attendance`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            lecturerId: user.id,
             courseCode: scheduleFormData.courseCode,
             scheduledDate: scheduleFormData.scheduledDate,
             scheduledTime: scheduleFormData.scheduledTime,
@@ -816,14 +834,13 @@ const PhysicalAttendancePage = () => {
 
     setLoading(true);
     try {
-      const response = await fetch(
+      const response = await fetchWithAuth(
         `${process.env.NEXT_PUBLIC_BACKEND_URL}/cancel-schedule`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             scheduleId: selectedSchedule.scheduleId,
-            lecturerId: user.id,
           }),
         }
       );
@@ -853,14 +870,13 @@ const PhysicalAttendancePage = () => {
       async (position) => {
         setLoading(true);
         try {
-          const response = await fetch(
+          const response = await fetchWithAuth(
             `${process.env.NEXT_PUBLIC_BACKEND_URL}/start-scheduled-session`,
             {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 scheduleId: schedule.scheduleId,
-                lecturerId: user.id,
                 latitude: position.coords.latitude,
                 longitude: position.coords.longitude,
               }),
@@ -902,8 +918,8 @@ const PhysicalAttendancePage = () => {
             {userRole === 'lecturer' ? 'Attendance Management' : 'Mark Your Attendance'}
           </h1>
           <p className="max-w-2xl text-sm leading-5 text-[#6B6172] sm:text-base">
-            {userRole === 'lecturer' 
-              ? 'Create and manage attendance sessions for your classes' 
+            {userRole === 'lecturer'
+              ? 'Create and manage attendance sessions for your classes'
               : 'Record your presence in the ongoing class session'}
           </p>
         </div>
@@ -930,10 +946,10 @@ const PhysicalAttendancePage = () => {
             <AlertCircle className="h-4 w-4" />
             <AlertTitle>⚠️ Ongoing Session Reminder</AlertTitle>
             <AlertDescription>
-              You have an active attendance session for {existingSession.courseCode} that is still running. 
-              <Button 
-                variant="outline" 
-                size="sm" 
+              You have an active attendance session for {existingSession.courseCode} that is still running.
+              <Button
+                variant="outline"
+                size="sm"
                 className="ml-2 h-8 rounded-md border-[#D3A900] bg-white px-3 text-xs font-semibold text-[#7A5A00] hover:bg-[#FCEEB3]"
                 onClick={() => setShowExistingSessionDialog(true)}
               >
@@ -964,7 +980,7 @@ const PhysicalAttendancePage = () => {
                 {userRole || 'Loading...'}
               </Badge>
             </div>
-            
+
             {/* Lecturer Tabs */}
             {userRole === 'lecturer' && (
               <div className="mt-5 grid grid-cols-2 gap-1 border-b border-[#E7DDF0] sm:flex sm:gap-4">
@@ -1042,7 +1058,7 @@ const PhysicalAttendancePage = () => {
                         ) : null}
                         End Session
                       </Button>
-                      <Button 
+                      <Button
                         onClick={resumeExistingSession}
                         disabled={loading}
                         className="bg-[#8437C8] font-semibold text-white hover:bg-[#6E27AE]"
@@ -1122,7 +1138,7 @@ const PhysicalAttendancePage = () => {
                             <option value="45" className="text-gray-900 bg-white dark:bg-gray-900 dark:text-gray-200">45 minutes</option>
                             <option value="60" className="text-gray-900 bg-white dark:bg-gray-900 dark:text-gray-200">1 hour</option>
                             <option value="90" className="text-gray-900 bg-white dark:bg-gray-900 dark:text-gray-200">1.5 hours</option>
-                            
+
                           </select>
                           <span className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-4">
                             <svg className="h-5 w-5 text-white/70" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"><path fillRule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.293l3.71-4.06a.75.75 0 111.08 1.04l-4.25 4.65a.75.75 0 01-1.08 0l-4.25-4.65a.75.75 0 01.02-1.06z" clipRule="evenodd" /></svg>
@@ -1150,13 +1166,13 @@ const PhysicalAttendancePage = () => {
                             try {
                               const position = await getCurrentPosition();
                               if (!position) return;
-                              const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL}/start-geofence-session`, {
+                              const response = await fetchWithAuth(`${process.env.NEXT_PUBLIC_BACKEND_URL}/start-geofence-session`, {
                                 method: 'POST',
                                 headers: {
                                   'Content-Type': 'application/json',
                                 },
                                 body: JSON.stringify({
-                                  hostId: user?.id,
+
                                   latitude: position.latitude,
                                   longitude: position.longitude
                                   // No timeLimit field at all
@@ -1223,7 +1239,7 @@ const PhysicalAttendancePage = () => {
                         </div>
                         <div className="mt-2">
                           <span className="text-3xl font-bold text-[#2D1A3A]">
-                            {sessionStartTime 
+                            {sessionStartTime
                               ? Math.floor((new Date().getTime() - sessionStartTime.getTime()) / 60000)
                               : 0}m
                           </span>
@@ -1250,7 +1266,7 @@ const PhysicalAttendancePage = () => {
                           <div className="w-3 h-3 rounded-full bg-emerald-500 animate-pulse"></div>
                           Live Attendance Feed
                         </h3>
-                        
+
                         {realtimeAttendance.length === 0 ? (
                           <div className="text-center py-8">
                             <p className="text-[#6B6172]">Waiting for students to mark attendance...</p>
@@ -1439,7 +1455,7 @@ const PhysicalAttendancePage = () => {
                           {schedules.completed.map((schedule: any) => {
                             const hasSessionId = !!schedule.sessionId;
                             const isExpired = !hasSessionId;
-                            
+
                             return (
                               <Card key={schedule.scheduleId} className={isExpired ? "border-orange-500/50 bg-orange-500/10" : "border-gray-500/50 bg-gray-500/10"}>
                                 <CardContent className="pt-6">
@@ -1519,7 +1535,7 @@ const PhysicalAttendancePage = () => {
                 {/* Step 1: Face Verification */}
                 {!faceVerified && (
                   <div className="animate-fadeIn">
-                    <FaceVerificationPanel sessionId={sessionId || ''} onVerified={() => setFaceVerified(true)} />
+                    <FaceVerificationPanel onVerified={() => setFaceVerified(true)} />
                   </div>
                 )}
 
@@ -1550,7 +1566,7 @@ const PhysicalAttendancePage = () => {
                       </div>
                     ) : (() => {
                       const activeCourses = studentCourses.filter(c => c.hasActiveSession);
-                      
+
                       if (studentCourses.length === 0) {
                         return (
                           <div className="w-full rounded-xl border border-[#E7C96E] bg-[#FFF7D9] p-6 text-center">
@@ -1657,8 +1673,8 @@ const PhysicalAttendancePage = () => {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <Button 
-                asChild 
+              <Button
+                asChild
                 className="w-full bg-[#8437C8] font-semibold text-white hover:bg-[#6E27AE]"
               >
                 <Link href="/admin/sessions">View All Sessions</Link>
@@ -1780,8 +1796,8 @@ const PhysicalAttendancePage = () => {
             >
               Cancel
             </Button>
-            <Button 
-              onClick={confirmStartAttendance} 
+            <Button
+              onClick={confirmStartAttendance}
               disabled={loading || !selectedCourse}
               className="w-full bg-[#8437C8] font-semibold text-white shadow-lg transition-all duration-200 hover:bg-[#6E27AE] disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
             >
@@ -1811,9 +1827,9 @@ const PhysicalAttendancePage = () => {
             </span>
           </div>
           <div className="mt-3 h-1.5 w-full rounded-full bg-[#E9DDF5]">
-            <div 
+            <div
               className="h-1.5 rounded-full bg-[#8437C8] transition-all duration-1000"
-              style={{ 
+              style={{
                 width: `${(remainingTime / (parseInt(timeLimit) * 60)) * 100}%`,
               }}
             />

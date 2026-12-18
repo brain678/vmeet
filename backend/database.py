@@ -15,32 +15,32 @@ load_dotenv()
 
 class DatabaseManager:
     _instance = None
-    
+
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super(DatabaseManager, cls).__new__(cls)
             cls._instance._initialized = False
         return cls._instance
-    
+
     def __init__(self):
         if self._initialized:
             return
-            
+
         self.MONGODB_URI = os.getenv("MONGODB_URI")
         self.DB_NAME = os.getenv("MONGODB_DB_NAME", "vmeet")
         self.ATTENDANCE_COLLECTION = os.getenv("MONGODB_ATTENDANCE_COLLECTION", "attendance")
-        
+
         if not self.MONGODB_URI:
             raise ValueError("MONGODB_URI environment variable is required")
-            
+
         self._connect_with_retry()
         self._initialized = True
-    
+
     def _connect_with_retry(self, max_retries=3, delay=1):
         """Establish MongoDB connection with retry mechanism"""
         attempt = 0
         last_error = None
-        
+
         while attempt < max_retries:
             try:
                 self.client = MongoClient(
@@ -53,7 +53,7 @@ class DatabaseManager:
                 )
                 # Test connection
                 self.client.server_info()
-                
+
                 # Initialize database and collections
                 self.db = self.client[self.DB_NAME]
                 self.attendance = self.db[self.ATTENDANCE_COLLECTION]
@@ -65,12 +65,12 @@ class DatabaseManager:
                 self.levels = self.db["levels"]
                 self.courses = self.db["courses"]
                 self.fs = GridFS(self.db)
-                
+
                 # Create indexes
                 self._create_indexes()
                 logger.info("Successfully connected to MongoDB")
                 return
-                
+
             except Exception as e:
                 last_error = e
                 attempt += 1
@@ -80,7 +80,7 @@ class DatabaseManager:
                 else:
                     logger.error(f"Failed to connect to MongoDB after {max_retries} attempts")
                     raise ConnectionFailure(f"Could not connect to MongoDB: {str(last_error)}")
-    
+
     def _create_indexes(self):
         """Create necessary indexes for better query performance"""
         try:
@@ -100,29 +100,29 @@ class DatabaseManager:
                 ("absenceFinalizationNextAttemptAt", ASCENDING),
             ])
             self.sessions.create_index([("created_at", ASCENDING)])
-            self.admins.create_index([("email", ASCENDING)])
-            
+
+
             # Departments indexes
             self.departments.create_index([("name", ASCENDING)])
             self.departments.create_index([("createdAt", ASCENDING)])
             self._ensure_unique_index(self.departments, "code")
-            
+
             # Levels indexes
             self.levels.create_index([("code", ASCENDING)])
             self.levels.create_index([("yearOfStudy", ASCENDING)])
             self.levels.create_index([("createdAt", ASCENDING)])
-            
+
             # Courses indexes
-            self.courses.create_index([("code", ASCENDING)])
+
             self.courses.create_index([("title", ASCENDING)])
             self.courses.create_index([("departmentId", ASCENDING)])
             self.courses.create_index([("levelId", ASCENDING)])
             self.courses.create_index([("createdAt", ASCENDING)])
             self.courses.create_index([("departmentName", ASCENDING)])
             self.courses.create_index([("levelCode", ASCENDING)])
-            
+
             # Schedules indexes
-            self.schedules.create_index([("scheduleId", ASCENDING)])
+
             self.schedules.create_index([("lecturerId", ASCENDING)])
             self.schedules.create_index([("courseCode", ASCENDING)])
             self.schedules.create_index([("status", ASCENDING)])
@@ -141,44 +141,69 @@ class DatabaseManager:
             logger.warning(f"Index creation warning (non-critical): {str(e)}")
 
     def _ensure_unique_index(self, collection, field_name):
-        """Safely create a unique index on a single field"""
+        """Ensure a single-field unique index without deleting documents."""
+        index_name = f"{field_name}_1"
+
         try:
-            collection.create_index([(field_name, ASCENDING)], unique=True, background=True)
-        except OperationFailure as e:
-            if e.code != 85:  # If error is not "index already exists"
-                logger.warning(f"Unable to create unique index on {field_name}: {str(e)}")
+            indexes = list(collection.list_indexes())
+
+            existing_index = next(
+                (
+                    index for index in indexes
+                    if list(index["key"].items()) == [(field_name, ASCENDING)]
+                ),
+                None
+            )
+
+            if existing_index and existing_index.get("unique", False):
+                logger.info("Unique index already exists: %s", index_name)
+                return
+
+            if existing_index:
+                old_name = existing_index["name"]
+                logger.info("Replacing index %s with a unique index.", old_name)
+                collection.drop_index(old_name)
+
+            try:
+                collection.create_index(
+                    [(field_name, ASCENDING)],
+                    unique=True,
+                    name=index_name
+                )
+                logger.info("Unique index created: %s", index_name)
+
+            except Exception:
+                if existing_index:
+                    logger.exception("Unique index creation failed; restoring old index.")
+                    collection.create_index(
+                        [(field_name, ASCENDING)],
+                        name=existing_index["name"]
+                    )
+                raise
+
+        except Exception as e:
+            logger.error(
+                "Unable to ensure unique index on %s: %s",
+                field_name,
+                str(e)
+            )
 
     def _ensure_unique_attendance_index(self):
-        """Safely create unique compound index for attendance records"""
+        """Attempt a unique attendance index without deleting existing records."""
         try:
-            # Check for duplicates first
-            pipeline = [
-                {"$group": {
-                    "_id": {"userId": "$userId", "sessionId": "$sessionId"},
-                    "count": {"$sum": 1},
-                    "docs": {"$push": "$_id"}
-                }},
-                {"$match": {"count": {"$gt": 1}}}
-            ]
-            
-            duplicates = list(self.attendance.aggregate(pipeline))
-            
-            # If duplicates exist, keep only the first record for each group
-            for dup in duplicates:
-                # Keep the first document, remove others
-                docs_to_remove = dup["docs"][1:]
-                if docs_to_remove:
-                    self.attendance.delete_many({"_id": {"$in": docs_to_remove}})
-            
-            # Now create the unique index
             self.attendance.create_index(
                 [("userId", ASCENDING), ("sessionId", ASCENDING)],
                 unique=True,
                 background=True
             )
+            logger.info("Unique attendance index verified or created.")
         except Exception as e:
-            logger.warning(f"Unable to create unique attendance index: {str(e)}")
-    
+            logger.warning(
+                "Could not create unique attendance index. "
+                "Existing attendance records were NOT deleted. Error: %s",
+                str(e)
+            )
+
     def ping(self) -> bool:
         """Check if database connection is alive"""
         try:
@@ -187,12 +212,12 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Database ping failed: {str(e)}")
             return False
-    
+
     def retry_operation(self, operation, max_retries=3):
         """Retry a database operation with exponential backoff"""
         attempt = 0
         last_error = None
-        
+
         while attempt < max_retries:
             try:
                 return operation()
@@ -205,43 +230,43 @@ class DatabaseManager:
                 else:
                     logger.error(f"Operation failed after {max_retries} attempts: {str(last_error)}")
                     raise
-    
+
     def close(self):
         """Close database connection"""
         if hasattr(self, 'client'):
             self.client.close()
-            
+
     # Role Management Methods
     def get_user_by_id(self, user_id: str) -> dict:
         """Get user by ID with role information"""
         return self.users.find_one({"userId": user_id})
-    
+
     def verify_role(self, user_id: str, required_role: str) -> bool:
         """Verify if a user has the required role"""
         user = self.get_user_by_id(user_id)
         return user is not None and user.get("role") == required_role
-    
+
     def get_lecturer_sessions(self, lecturer_id: str, include_inactive: bool = False) -> list:
         """Get all sessions created by a lecturer"""
         query = {"hostId": lecturer_id}
         if not include_inactive:
             query["status"] = "active"
         return list(self.sessions.find(query, {"_id": 0}).sort("created_at", -1))
-    
+
     def get_student_attendance(self, student_id: str) -> list:
         """Get all attendance records for a student"""
         return list(self.attendance.find(
             {"userId": student_id},
             {"_id": 0}
         ).sort("created_at", -1))
-    
+
     def is_lecturer(self, user_id: str) -> bool:
         """Check if user is a lecturer"""
         return self.verify_role(user_id, "lecturer")
-    
+
     def is_student(self, user_id: str) -> bool:
         """Check if user is a student"""
         return self.verify_role(user_id, "student")
-            
+
 # Create a global instance
 db = DatabaseManager()

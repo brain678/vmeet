@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import {
   Activity,
   BookOpen,
@@ -71,6 +71,23 @@ function studentMatches(attendee: AttendanceStudent, student: AttendanceStudent)
 export default function AttendancePage() {
   const router = useRouter();
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
+
+  const fetchWithAuth = async (url: string, options: Parameters<typeof fetch>[1] = {}) => {
+    const token = await getToken();
+    if (!token) {
+      throw new Error('Authentication token unavailable. Please sign in again.');
+    }
+
+    return fetch(url, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  };
+
   const [authorized, setAuthorized] = useState(false);
   const [report, setReport] = useState<AttendanceReport | null>(null);
   const [loading, setLoading] = useState(true);
@@ -110,7 +127,7 @@ export default function AttendancePage() {
     const loadReport = async () => {
       setLoading(true);
       try {
-        const reportResponse = await fetch(`${BACKEND_URL}/attendance-report?userId=${encodeURIComponent(user.id)}`);
+        const reportResponse = await fetchWithAuth(`${BACKEND_URL}/attendance-report?userId=${encodeURIComponent(user.id)}`);
         const reportData = await reportResponse.json();
         if (reportResponse.status === 403) {
           router.push('/');
@@ -131,7 +148,7 @@ export default function AttendancePage() {
 
     loadReport();
     return () => { cancelled = true; };
-  }, [user?.id, isLoaded, router]);
+  }, [user?.id, isLoaded, router, getToken]);
 
   useEffect(() => {
     if (tab !== 'students' || !user?.id || studentsLoaded) return;
@@ -139,7 +156,7 @@ export default function AttendancePage() {
     const loadStudents = async () => {
       setStudentsLoading(true);
       try {
-        const response = await fetch(`${BACKEND_URL}/attendance-report/students?userId=${encodeURIComponent(user.id)}`);
+        const response = await fetchWithAuth(`${BACKEND_URL}/attendance-report/students?userId=${encodeURIComponent(user.id)}`);
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || 'Failed to load students.');
         if (!cancelled) {
@@ -157,7 +174,7 @@ export default function AttendancePage() {
     };
     loadStudents();
     return () => { cancelled = true; };
-  }, [tab, user?.id, studentsLoaded]);
+  }, [tab, user?.id, studentsLoaded, getToken]);
 
   const selectedStudent = students.find((student) => {
     const option = student.matric ? `${student.name} · ${student.matric}` : student.name;
@@ -182,7 +199,7 @@ export default function AttendancePage() {
       setStudentHistorySessions([]);
       try {
         const params = new URLSearchParams({ userId: user.id, studentId });
-        const response = await fetch(`${BACKEND_URL}/attendance-report/student-history?${params}`);
+        const response = await fetchWithAuth(`${BACKEND_URL}/attendance-report/student-history?${params}`);
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || 'Failed to load student history.');
         if (!cancelled) setStudentHistorySessions(data.sessions || []);
@@ -197,7 +214,7 @@ export default function AttendancePage() {
     };
     loadHistory();
     return () => { cancelled = true; };
-  }, [tab, user?.id, selectedStudent]);
+  }, [tab, user?.id, selectedStudent, getToken]);
 
   const yearOptions = useMemo(() => {
     const years = new Set((report?.sessions || []).flatMap((session) => {
@@ -295,7 +312,7 @@ export default function AttendancePage() {
     setSessionDetailLoading(true);
     try {
       const params = new URLSearchParams({ userId: user.id });
-      const response = await fetch(`${BACKEND_URL}/attendance-report/session/${encodeURIComponent(session.sessionId)}?${params}`);
+      const response = await fetchWithAuth(`${BACKEND_URL}/attendance-report/session/${encodeURIComponent(session.sessionId)}?${params}`);
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Failed to load session details.');
       if (requestId !== sessionDetailRequest.current) return;
@@ -320,7 +337,7 @@ export default function AttendancePage() {
     try {
       setDownloading(session.sessionId);
       setMessage('');
-      const response = await fetch(`${BACKEND_URL}/download-attendance?sessionId=${encodeURIComponent(session.sessionId)}&userId=${encodeURIComponent(user.id)}&t=${Date.now()}`, {
+      const response = await fetchWithAuth(`${BACKEND_URL}/download-attendance/${encodeURIComponent(session.sessionId)}?t=${Date.now()}`, {
         headers: { Accept: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' },
       });
       if (!response.ok) throw new Error((await response.text()) || `Download failed: ${response.statusText}`);
@@ -348,10 +365,10 @@ export default function AttendancePage() {
     if (!user?.id || !window.confirm('Delete this session and its attendance records? This cannot be undone.')) return;
     try {
       setDeleting(sessionId);
-      const response = await fetch(`${BACKEND_URL}/delete-attendance`, {
+      const response = await fetchWithAuth(`${BACKEND_URL}/delete-attendance`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, userId: user.id }),
+        body: JSON.stringify({ sessionId }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || 'Failed to delete attendance session.');
@@ -372,7 +389,7 @@ export default function AttendancePage() {
     if (!user?.id) return;
     setExporting(true);
     try {
-      const response = await fetch(`${BACKEND_URL}/attendance-report/session-details`, {
+      const response = await fetchWithAuth(`${BACKEND_URL}/attendance-report/session-details`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

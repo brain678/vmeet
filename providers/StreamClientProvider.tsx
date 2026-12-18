@@ -2,7 +2,7 @@
 
 import { ReactNode, useEffect, useState } from 'react';
 import { StreamVideoClient, StreamVideo } from '@stream-io/video-react-sdk';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 
 import { tokenProvider } from '@/app/actions/stream.actions';
 import { BACKEND_URL } from '@/constants/config';
@@ -13,6 +13,7 @@ const API_KEY = process.env.NEXT_PUBLIC_STREAM_API_KEY;
 const StreamVideoProvider = ({ children }: { children: ReactNode }) => {
   const [videoClient, setVideoClient] = useState<StreamVideoClient>();
   const { user, isLoaded } = useUser();
+  const { getToken } = useAuth();
 
   useEffect(() => {
     if (!isLoaded || !user) return;
@@ -26,7 +27,15 @@ const StreamVideoProvider = ({ children }: { children: ReactNode }) => {
       const timeoutId = setTimeout(() => controller.abort(), 4000);
 
       try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`, { signal: controller.signal });
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          signal: controller.signal,
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
         if (response.ok) {
           const data = await response.json();
           backendName = typeof data.name === 'string' ? data.name.trim() : '';
@@ -64,7 +73,7 @@ const StreamVideoProvider = ({ children }: { children: ReactNode }) => {
     return () => {
       cancelled = true;
     };
-  }, [user, isLoaded]);
+  }, [user, isLoaded, getToken]);
 
   if (!videoClient) return <Loader />;
 

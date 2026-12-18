@@ -17,7 +17,6 @@ interface Department {
 
 export default function DepartmentsPage() {
   const router = useRouter();
-  const [isAdmin, setIsAdmin] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -38,7 +37,6 @@ export default function DepartmentsPage() {
       return;
     }
 
-    setIsAdmin(true);
     loadData();
   }, [router]);
 

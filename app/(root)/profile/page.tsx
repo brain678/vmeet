@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, type ChangeEvent, type FormEvent } from 'react';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { useRouter } from 'next/navigation';
 import Loader from '@/components/Loader';
 import { Input } from '@/components/ui/input';
@@ -39,6 +39,7 @@ interface UserData {
 
 export default function ProfilePage() {
   const { user } = useUser();
+  const { getToken } = useAuth();
   const router = useRouter();
   const { toast } = useToast();
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -71,7 +72,14 @@ export default function ProfilePage() {
       if (!user?.id) return;
 
       try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) {
+          throw new Error('Authentication token unavailable. Please sign in again.');
+        }
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         if (!response.ok) {
           throw new Error('Failed to load profile data');
         }
@@ -283,7 +291,6 @@ export default function ProfilePage() {
 
     try {
       const formDataToSend = new FormData();
-      formDataToSend.append('userId', user.id);
       formDataToSend.append('name', formData.name);
       formDataToSend.append('matricNumber', formData.matricNumber);
       formDataToSend.append('department', formData.department);
@@ -296,8 +303,14 @@ export default function ProfilePage() {
       // First upload the image if provided
       if (file) {
         console.log('[Update] Uploading face image...');
+        const token = await getToken();
+        if (!token) {
+          throw new Error('Authentication token unavailable. Please sign in again.');
+        }
+
         const imageResponse = await fetch(`${BACKEND_URL}/upload-face-image`, {
           method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
           body: formDataToSend,
         });
 
@@ -309,10 +322,16 @@ export default function ProfilePage() {
 
       // Then update the profile
       console.log('[Update] Saving profile info...');
+      const token = await getToken();
+      if (!token) {
+        throw new Error('Authentication token unavailable. Please sign in again.');
+      }
+
       const updateResponse = await fetch(`${BACKEND_URL}/register-student`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           userId: user.id,

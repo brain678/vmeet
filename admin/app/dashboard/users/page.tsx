@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
+import { adminUsersAPI } from '@/lib/api';
 
 interface User {
   _id: string;
@@ -59,20 +60,7 @@ export default function UsersPage() {
         params.append('search', searchTerm.trim());
       }
 
-      const response = await fetch(
-        `http://localhost:8000/get-all-users?${params.toString()}`,
-        {
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error('Failed to fetch users');
-      }
-
-      const data = await response.json();
+      const data = await adminUsersAPI.list(params.toString());
       setUsers(data.data || []);
       setTotalUsers(data.total || 0);
     } catch (error) {

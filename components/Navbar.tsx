@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { useEffect, useState } from 'react';
 import MobileNav from './MobileNav';
 import { BACKEND_URL } from '@/constants/config';
@@ -9,13 +9,19 @@ import Image from 'next/image';
 
 const Navbar = () => {
   const { user } = useUser();
+  const { getToken } = useAuth();
   const [userRole, setUserRole] = useState<string | null>(null);
 
   useEffect(() => {
     const checkUserRole = async () => {
       if (!user?.id) return;
       try {
-        const response = await fetch(`${BACKEND_URL}/get-user-role?userId=${user.id}`);
+        const token = await getToken();
+        if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
+
+        const response = await fetch(`${BACKEND_URL}/get-user-role`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const userData = await response.json();
         setUserRole(userData.role);
       } catch (error) {
@@ -24,7 +30,7 @@ const Navbar = () => {
     };
 
     checkUserRole();
-  }, [user?.id]);
+  }, [user?.id, getToken]);
 
   return (
     <nav className="relative flex h-16 items-center justify-between px-4 sm:px-5 md:justify-end md:px-6">

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter, useParams } from 'next/navigation';
 import Link from 'next/link';
+import { adminUsersAPI } from '@/lib/api';
 
 interface UserDetail {
   _id: string;
@@ -51,20 +52,7 @@ export default function UserDetailsPage() {
   const loadUserDetails = async () => {
     try {
       setLoading(true);
-      const response = await fetch(
-        `http://localhost:8000/get-user-role?userId=${userId}`,
-        {
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error('Failed to fetch user details');
-      }
-
-      const data = await response.json();
+      const data = await adminUsersAPI.detail(userId);
       setUser({
         _id: data._id || userId,
         userId: data.userId || userId,
@@ -96,23 +84,7 @@ export default function UserDetailsPage() {
 
     try {
       setActionLoading(true);
-      const response = await fetch(
-        `http://localhost:8000/admin/restrict-user`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            userId: user.userId,
-            restrict: true,
-          }),
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error('Failed to restrict user');
-      }
+      await adminUsersAPI.restrict(user.userId, true);
 
       setUser({ ...user, isRestricted: true });
       alert('User has been restricted successfully');
@@ -129,23 +101,7 @@ export default function UserDetailsPage() {
 
     try {
       setActionLoading(true);
-      const response = await fetch(
-        `http://localhost:8000/admin/restrict-user`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            userId: user.userId,
-            restrict: false,
-          }),
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error('Failed to unrestrict user');
-      }
+      await adminUsersAPI.restrict(user.userId, false);
 
       setUser({ ...user, isRestricted: false });
       alert('User has been unrestricted successfully');
@@ -162,22 +118,7 @@ export default function UserDetailsPage() {
 
     try {
       setActionLoading(true);
-      const response = await fetch(
-        `http://localhost:8000/admin/delete-user`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            userId: user.userId,
-          }),
-        }
-      );
-
-      if (!response.ok) {
-        throw new Error('Failed to delete user');
-      }
+      await adminUsersAPI.delete(user.userId);
 
       alert('User has been deleted successfully');
       router.push('/dashboard/users');

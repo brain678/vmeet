@@ -1,5 +1,5 @@
 'use client';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import dynamic from 'next/dynamic';
 import {
   CallControls,
@@ -11,7 +11,7 @@ import {
   useCall,
   useCallStateHooks,
 } from '@stream-io/video-react-sdk';
-import { useUser } from '@clerk/nextjs';
+import { useAuth, useUser } from '@clerk/nextjs';
 import { Box, Text, Button } from '@chakra-ui/react';
 import { toast } from '@/components/ui/use-toast';
 import { ToastAction } from '@/components/ui/toast';
@@ -55,11 +55,29 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
   const [layout, setLayout] = useState<CallLayoutType>('grid');
   const [showParticipants, setShowParticipants] = useState(false);
   const [showControls, setShowControls] = useState(true);
-  const [attendanceActive, setAttendanceActive] = useState(false);  const [currentSessionId, setCurrentSessionId] = useState<string>('');
+  const [attendanceActive, setAttendanceActive] = useState(false);
+  const [currentSessionId, setCurrentSessionId] = useState<string>('');
   const [attendanceData, setAttendanceData] = useState<AttendanceData | null>(null);
   const { useCallCallingState, useHasOngoingScreenShare } = useCallStateHooks();
   const hasOngoingScreenShare = useHasOngoingScreenShare();
   const { user } = useUser();
+  const { getToken } = useAuth();
+
+  const fetchWithAuth = useCallback(async (url: string, options: Parameters<typeof fetch>[1] = {}) => {
+    const token = await getToken();
+    if (!token) {
+      throw new Error('Authentication token unavailable. Please sign in again.');
+    }
+
+    return fetch(url, {
+      ...options,
+      headers: {
+        ...(options.headers || {}),
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  }, [getToken]);
+
   const call = useCall();
   const streamHostId = call?.state.createdBy?.id;
   const isHost = user?.id && streamHostId && user.id === streamHostId;
@@ -80,7 +98,7 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
       const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
       if (sessionId) {
         try {
-          const response = await fetch(`${backendUrl}/get-session-status?sessionId=${sessionId}`);
+          const response = await fetchWithAuth(`${backendUrl}/get-session-status?sessionId=${sessionId}`);
           const data = await response.json();
           if (response.ok) {
             setCurrentSessionId(sessionId);
@@ -145,7 +163,7 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
 
         try {
           const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
-          await fetch(`${backendUrl}/end-attendance-session`, {
+          await fetchWithAuth(`${backendUrl}/end-attendance-session`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ sessionId: currentSessionId }),
@@ -159,7 +177,7 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
         console.error('[Attendance] Cleanup on unmount failed:', error);
       });
     };
-  }, [call, currentSessionId]);
+  }, [call, currentSessionId, fetchWithAuth]);
 
   const handleAttendanceToggle = async () => {
     if (!call || !user?.id) {
@@ -206,12 +224,11 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
       });
 
       // First create session in backend
-      const createResponse = await fetch(`${backendUrl}/create-attendance-session`, {
+      const createResponse = await fetchWithAuth(`${backendUrl}/create-attendance-session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sessionId: sessionId,
-          hostId: user.id,
           classTitle: classTitle
         }),
       });
@@ -232,7 +249,7 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
       });
 
       // After stream is updated, verify with backend again
-      const verifyResponse = await fetch(`${backendUrl}/get-session-status?sessionId=${sessionId}`);
+      const verifyResponse = await fetchWithAuth(`${backendUrl}/get-session-status?sessionId=${sessionId}`);
       const verifyData = await verifyResponse.json();
       setAttendanceActive(!!verifyData.isActive);
       setCurrentSessionId(sessionId);
@@ -264,7 +281,7 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
     
     try {
       // First end session in backend
-      const endResponse = await fetch(`${backendUrl}/end-attendance-session`, {
+      const endResponse = await fetchWithAuth(`${backendUrl}/end-attendance-session`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
@@ -298,7 +315,7 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
       }
 
       // After ending, verify with backend again
-      const verifyResponse = await fetch(`${backendUrl}/get-session-status?sessionId=${currentSessionId}`);
+      const verifyResponse = await fetchWithAuth(`${backendUrl}/get-session-status?sessionId=${currentSessionId}`);
       const verifyData = await verifyResponse.json();
       setAttendanceActive(!!verifyData.isActive);
       if (!verifyData.isActive) setCurrentSessionId('');
@@ -327,10 +344,52 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
         return <SpeakerLayout participantsBarPosition="right" />;
     }
   };
+  const handleDownloadReport = async (downloadUrl: string) => {
+    if (typeof window === 'undefined' || !user?.id) return;
+
+    const sessionId = downloadUrl.split('/').pop();
+    if (!sessionId) {
+      toast({
+        title: "Download failed",
+        description: "Invalid attendance report URL.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    try {
+      const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+      const response = await fetchWithAuth(
+        `${backendUrl}/download-attendance/${encodeURIComponent(sessionId)}`
+      );
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.detail || "Failed to download attendance report.");
+      }
+
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `attendance-${sessionId}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch (error) {
+      console.error('[Attendance] Report download failed:', error);
+      toast({
+        title: "Download failed",
+        description: error instanceof Error ? error.message : "Unable to download attendance report.",
+        variant: "destructive",
+      });
+    }
+  };
+
   const handleSessionEnd = async (data: AttendanceData) => {
     setAttendanceData(data);
     onSessionEnd?.(data);
-    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
     toast({
       title: "Attendance Stopped Successfully",
       description: `${data.recordCount} records saved. Click here to download the report.`,
@@ -339,11 +398,7 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
         <ToastAction 
           altText="Download report" 
           onClick={() => {
-            if (typeof window !== 'undefined' && user?.id) {
-              // Use the download endpoint with query parameters
-              const downloadUrl = `${backendUrl}/download-attendance?sessionId=${data.downloadUrl.split('/').pop()}&userId=${user.id}`;
-              window.location.href = downloadUrl;
-            }
+            handleDownloadReport(data.downloadUrl!);
           }}
         >
           Download
@@ -512,12 +567,8 @@ const MeetingRoom = ({ onSessionEnd }: MeetingRoomProps) => {
               colorScheme="blue"
               size={["xs", "sm"]}
               onClick={() => {
-                if (typeof window !== 'undefined' && user?.id && attendanceData.downloadUrl) {
-                  const sessionId = attendanceData.downloadUrl.split('/').pop();
-                  if (sessionId) {
-                    const downloadUrl = `${process.env.NEXT_PUBLIC_BACKEND_URL}/download-attendance?sessionId=${sessionId}&userId=${user.id}`;
-                    window.location.href = downloadUrl;
-                  }
+                if (attendanceData.downloadUrl) {
+                  handleDownloadReport(attendanceData.downloadUrl);
                 }
               }}
               display="flex"

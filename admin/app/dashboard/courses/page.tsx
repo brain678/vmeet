@@ -34,7 +34,6 @@ interface Course {
 
 export default function CoursesPage() {
   const router = useRouter();
-  const [isAdmin, setIsAdmin] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [courses, setCourses] = useState<Course[]>([]);
@@ -67,7 +66,6 @@ export default function CoursesPage() {
       return;
     }
     
-    setIsAdmin(true);
     loadData();
   }, [router]);
 
@@ -265,16 +263,18 @@ export default function CoursesPage() {
       case 'title':
         compareValue = a.title.localeCompare(b.title);
         break;
-      case 'dept':
+      case 'dept': {
         const deptA = a.departmentName || 'Unknown';
         const deptB = b.departmentName || 'Unknown';
         compareValue = deptA.localeCompare(deptB);
         break;
-      case 'level':
+      }
+      case 'level': {
         const levelA = a.levelCode || 100;
         const levelB = b.levelCode || 100;
         compareValue = levelA - levelB;
         break;
+      }
       default:
         compareValue = 0;
     }
@@ -462,7 +462,7 @@ export default function CoursesPage() {
               <div className="flex flex-wrap gap-2">
                 {searchTerm && (
                   <span className="inline-flex items-center px-3 py-1 rounded-full text-sm font-medium bg-blue-100 text-blue-800">
-                    Search: "{searchTerm}"
+                    Search: &quot;{searchTerm}&quot;
                     <button onClick={() => setSearchTerm('')} className="ml-2 hover:text-blue-600">
                       ×
                     </button>

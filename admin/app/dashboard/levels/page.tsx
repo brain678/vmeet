@@ -17,7 +17,6 @@ interface Level {
 
 export default function LevelsPage() {
   const router = useRouter();
-  const [isAdmin, setIsAdmin] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [levels, setLevels] = useState<Level[]>([]);
@@ -37,7 +36,6 @@ export default function LevelsPage() {
       return;
     }
 
-    setIsAdmin(true);
     loadData();
   }, [router]);
 

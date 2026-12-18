@@ -1,6 +1,6 @@
 "use client";
 import React, { useState, useRef } from 'react';
-import { useUser } from "@clerk/nextjs";
+import { useAuth } from "@clerk/nextjs";
 
 export default function UploadFaceImage() {
   const [file, setFile] = useState(null);
@@ -11,8 +11,7 @@ export default function UploadFaceImage() {
   const [matric, setMatric] = useState("");
   const [department, setDepartment] = useState(""); // Add this line
   const videoRef = useRef(null);
-  const { user } = useUser();
-  const userId = user?.id;
+  const { getToken } = useAuth();
 
   // Start webcam
   const startCamera = async () => {
@@ -31,10 +30,6 @@ export default function UploadFaceImage() {
       setMessage("Select or capture an image first.");
       return;
     }
-    if (!userId) {
-      setMessage("User not identified.");
-      return;
-    }
     if (!name || !matric || !department) {
       setMessage("Please enter your name, matric number, and department.");
       return;
@@ -44,7 +39,6 @@ export default function UploadFaceImage() {
     
     try {
       const formData = new FormData();
-      formData.append("userId", userId);
       formData.append("name", name);
       formData.append("matric", matric);
       formData.append("file", file);
@@ -54,8 +48,16 @@ export default function UploadFaceImage() {
       const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
       console.log("Backend URL:", backendUrl);
       
+      const token = await getToken();
+      if (!token) {
+        throw new Error("Authentication token unavailable. Please sign in again.");
+      }
+
       const res = await fetch(`${backendUrl}/upload-face-image`, {
         method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
         body: formData,
       });
       
