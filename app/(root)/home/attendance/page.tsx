@@ -198,7 +198,7 @@ export default function AttendancePage() {
       setStudentHistoryLoading(true);
       setStudentHistorySessions([]);
       try {
-        const params = new URLSearchParams({ userId: user.id, studentId });
+        const params = new URLSearchParams({ studentId });
         const response = await fetchWithAuth(`${BACKEND_URL}/attendance-report/student-history?${params}`);
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || 'Failed to load student history.');
@@ -393,7 +393,6 @@ export default function AttendancePage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          userId: user.id,
           sessionIds: filteredSessions.map((session) => session.sessionId),
         }),
       });

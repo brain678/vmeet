@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.background import BackgroundTask
 from dotenv import load_dotenv
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment
 from pymongo import MongoClient, ASCENDING
@@ -31,6 +32,7 @@ from attendance_utils import (
 from face_verification import get_face_verifier
 import io
 import base64
+from PIL import Image, UnidentifiedImageError
 from routes.attendance import router as attendance_router
 from routes.admin_sessions import router as admin_sessions_router
 from routes.courses import router as courses_router
@@ -39,6 +41,62 @@ from scheduler import initialize_scheduler
 
 
 app = FastAPI()
+
+
+# Image upload safeguards shared by all image endpoints.
+MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+async def read_bounded_image_upload(file: UploadFile) -> bytes:
+    """Read an image upload without allowing unbounded memory consumption."""
+    try:
+        if not (file.content_type or "").lower().startswith("image/"):
+            raise HTTPException(status_code=400, detail="File must be an image")
+
+        chunks = []
+        total = 0
+
+        while True:
+            chunk = await file.read(min(64 * 1024, MAX_IMAGE_UPLOAD_BYTES + 1 - total))
+            if not chunk:
+                break
+
+            total += len(chunk)
+            if total > MAX_IMAGE_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Image exceeds the 5 MB upload limit"
+                )
+            chunks.append(chunk)
+
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Uploaded image is empty")
+
+        image_bytes = b"".join(chunks)
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as image:
+                if image.format not in {"JPEG", "PNG", "WEBP"}:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Only JPEG, PNG, and WebP images are supported"
+                    )
+
+                width, height = image.size
+                if width <= 0 or height <= 0 or width * height > 20_000_000:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Image dimensions exceed the 20-megapixel limit"
+                    )
+
+                image.verify()
+        except HTTPException:
+            raise
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+            raise HTTPException(status_code=400, detail="Uploaded file is not a valid image")
+
+        return image_bytes
+    finally:
+        await file.close()
 
 
 def require_admin(request: Request):
@@ -88,7 +146,7 @@ import shutil
 import numpy as np
 from routes.attendance import router as attendance_router
 from routes.auth import router as auth_router
-from routes.auto_scheduler import start_auto_scheduler, auto_start_scheduled_sessions, auto_complete_sessions
+from routes.auto_scheduler import start_auto_scheduler
 import asyncio
 
 # Configure logging
@@ -108,12 +166,107 @@ load_dotenv()
 CLERK_SECRET_KEY = os.getenv("CLERK_SECRET_KEY")
 CLERK_API_URL = "https://api.clerk.com/v1"
 
+
+def get_clerk_user_profile(clerk_user_id: str) -> dict:
+    """Retrieve trusted, verified account details directly from Clerk."""
+    if not CLERK_SECRET_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Account verification service is not configured"
+        )
+
+    try:
+        response = requests.get(
+            f"{CLERK_API_URL}/users/{clerk_user_id}",
+            headers={
+                "Authorization": f"Bearer {CLERK_SECRET_KEY}",
+                "Content-Type": "application/json"
+            },
+            timeout=10
+        )
+
+        if response.status_code == 404:
+            raise HTTPException(
+                status_code=401,
+                detail="Clerk account could not be verified"
+            )
+
+        if response.status_code in (401, 403):
+            logger.error("Clerk rejected the configured server credentials")
+            raise HTTPException(
+                status_code=503,
+                detail="Account verification service is unavailable"
+            )
+
+        response.raise_for_status()
+        clerk_user = response.json()
+
+        primary_email_id = clerk_user.get("primary_email_address_id")
+        email_addresses = clerk_user.get("email_addresses", [])
+
+        primary_email_record = next(
+            (
+                item for item in email_addresses
+                if item.get("id") == primary_email_id
+            ),
+            None
+        )
+
+        if not primary_email_record:
+            raise HTTPException(
+                status_code=400,
+                detail="Your Clerk account needs a primary email address"
+            )
+
+        primary_email = primary_email_record.get("email_address")
+        verification = primary_email_record.get("verification") or {}
+
+        if not isinstance(primary_email, str) or not primary_email.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Your Clerk account needs a valid primary email address"
+            )
+
+        if verification.get("status") != "verified":
+            raise HTTPException(
+                status_code=403,
+                detail="Please verify your primary email address before continuing"
+            )
+
+        first_name = clerk_user.get("first_name") or ""
+        last_name = clerk_user.get("last_name") or ""
+        full_name = f"{first_name} {last_name}".strip()
+
+        if not full_name:
+            full_name = clerk_user.get("username") or "User"
+
+        return {
+            "userId": clerk_user_id,
+            "email": primary_email.strip(),
+            "name": full_name
+        }
+
+    except HTTPException:
+        raise
+    except requests.RequestException:
+        logger.exception("Clerk profile lookup failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not verify your account with Clerk"
+        )
+    except (ValueError, TypeError, AttributeError):
+        logger.exception("Invalid response received from Clerk")
+        raise HTTPException(
+            status_code=502,
+            detail="Invalid account verification response"
+        )
+
 def delete_clerk_user(clerk_user_id: str) -> bool:
     """Delete a user from Clerk"""
     if not CLERK_SECRET_KEY:
         logger.warning("CLERK_SECRET_KEY not configured, skipping Clerk user deletion")
         return False
-    
+
     try:
         headers = {
             "Authorization": f"Bearer {CLERK_SECRET_KEY}",
@@ -121,9 +274,10 @@ def delete_clerk_user(clerk_user_id: str) -> bool:
         }
         response = requests.delete(
             f"{CLERK_API_URL}/users/{clerk_user_id}",
-            headers=headers
+            headers=headers,
+            timeout=10
         )
-        
+
         if response.status_code == 204:
             logger.info(f"Successfully deleted Clerk user: {clerk_user_id}")
             return True
@@ -183,12 +337,6 @@ async def startup_event():
         auto_start_task = start_auto_scheduler()
         app.state.background_tasks.append(auto_start_task)
 
-        # Automatically complete expired classes
-        auto_complete_task = asyncio.create_task(
-            auto_complete_sessions()
-        )
-        app.state.background_tasks.append(auto_complete_task)
-
         logger.info("All background tasks initialized")
 
     except Exception:
@@ -240,8 +388,13 @@ async def upload_profile_image(
         if not (file.content_type or '').startswith('image/'):
             raise HTTPException(status_code=400, detail="File must be an image")
 
-        image_bytes = await file.read()
-        mime_type = file.content_type or 'image/jpeg'
+        image_bytes = await read_bounded_image_upload(file)
+        with Image.open(io.BytesIO(image_bytes)) as validated_image:
+            mime_type = {
+                "JPEG": "image/jpeg",
+                "PNG": "image/png",
+                "WEBP": "image/webp"
+            }[validated_image.format]
         base64_image = base64.b64encode(image_bytes).decode('utf-8')
         data_url = f"data:{mime_type};base64,{base64_image}"
 
@@ -280,7 +433,7 @@ async def upload_profile_image(
             status_code=500,
             content={
                 "status": "error",
-                "message": f"An error occurred while uploading the profile photo: {str(e)}"
+                "message": "An unexpected error occurred while uploading the profile photo. Please try again."
             }
         )
 
@@ -295,30 +448,30 @@ async def upload_face_image(
 ):
     logger.info(f"Received face image upload request for user: {current_user_id}")
     face_verifier = get_face_verifier()
-    
+
     try:
         # Validate required input
         if not current_user_id:
             raise HTTPException(status_code=400, detail="User ID is required")
-            
+
         # Validate file type
         if not (file.content_type or '').startswith('image/'):
             raise HTTPException(status_code=400, detail="File must be an image")
 
         # Read uploaded image into memory (avoid disk I/O)
-        image_bytes = await file.read()
+        image_bytes = await read_bounded_image_upload(file)
 
         # Verify face quality with enhanced security checks using in-memory bytes
         logger.debug("Verifying face quality and liveness (in-memory)...")
         verification_result = face_verifier.verify_face_quality_from_bytes(image_bytes)
-        
+
         if not verification_result.get("valid", False):
             logger.warning(f"Face verification failed: {verification_result.get('reason')}")
             raise HTTPException(
-                status_code=400, 
+                status_code=400,
                 detail=f"Face verification failed: {verification_result.get('reason')}"
             )
-        
+
         # Check confidence score
         confidence = verification_result.get("confidence", 0)
         if confidence < 0.55:  # Lowered from 0.65 due to frontend liveness verification
@@ -327,7 +480,7 @@ async def upload_face_image(
                 status_code=400,
                 detail=f"Face quality not sufficient. Please ensure good lighting and clear face. (Confidence: {confidence:.2%})"
             )
-        
+
         logger.info(f"Face verified successfully. Confidence: {confidence:.2%}, Spoof Score: {verification_result.get('spoof_score', 0):.2%}")
 
         # Compute and cache embedding for the reference image to avoid reprocessing later
@@ -342,51 +495,128 @@ async def upload_face_image(
         except Exception as e:
             logger.warning(f"upload_face_image: error computing embedding: {e}")
             embedding = None
-        def store_in_gridfs():
-            # Remove old image from GridFS if exists
-            for old in db.fs.find({"filename": f"ref_{current_user_id}.jpg"}):
-                db.fs.delete(old._id)
+        # Confirm the initialized Clerk user exists before storing a face image.
+        existing_user = db.retry_operation(
+            lambda: db.users.find_one({"userId": current_user_id})
+        )
+        if not existing_user:
+            raise HTTPException(
+                status_code=404,
+                detail="User profile not found. Please initialize your account first."
+            )
 
-            # Store new image in GridFS using in-memory bytes
-            bio = io.BytesIO(image_bytes)
-            file_id = db.fs.put(bio, filename=f"ref_{current_user_id}.jpg", userId=current_user_id, uploadedAt=datetime.utcnow())
+        # Reuse one file ID across retries to avoid duplicate GridFS uploads.
+        file_id = ObjectId()
+        filename = f"ref_{current_user_id}.jpg"
+
+        def store_in_gridfs():
             stored_file = db.fs.find_one({"_id": file_id})
-            if not stored_file:
-                raise Exception("Failed to verify stored image")
+            if stored_file:
+                return file_id
+
+            bio = io.BytesIO(image_bytes)
+            db.fs.put(
+                bio,
+                _id=file_id,
+                filename=filename,
+                userId=current_user_id,
+                uploadedAt=datetime.utcnow()
+            )
+
+            if not db.fs.find_one({"_id": file_id}):
+                raise RuntimeError("Failed to verify stored image")
+
             return file_id
 
-        # Retry GridFS operation if needed
-        file_id = db.retry_operation(store_in_gridfs)
-        
-        # Save user info to MongoDB with verification metadata
+        db.retry_operation(store_in_gridfs)
+
+        # Save verification metadata only on the existing user profile.
+        verified_at = datetime.utcnow()
+
         def update_user():
             update_doc = {
                 "userId": current_user_id,
                 "name": name,
                 "matric": matric,
                 "department": department,
-                "lastUpdated": datetime.utcnow(),
+                "lastUpdated": verified_at,
                 "hasReferenceImage": True,
                 "faceVerification": {
                     "verified": True,
                     "confidence": confidence,
-                    "verifiedAt": datetime.utcnow(),
+                    "verifiedAt": verified_at,
                     "lightingQuality": verification_result.get("lighting_quality", 0),
                     "spoofScore": verification_result.get("spoof_score", 0)
                 }
             }
+            update_operations = {"$set": update_doc}
             if embedding is not None:
                 update_doc["faceEmbedding"] = embedding
+            else:
+                # Never retain an embedding belonging to the previous image.
+                update_operations["$unset"] = {"faceEmbedding": ""}
 
             return db.users.update_one(
                 {"userId": current_user_id},
-                {"$set": update_doc},
-                upsert=True
+                update_operations,
+                upsert=False
             )
 
-        result = db.retry_operation(update_user)
-        logger.info(f"MongoDB update result - Modified: {result.modified_count}, Upserted: {result.upserted_id is not None}")
-        
+        try:
+            result = db.retry_operation(update_user)
+        except Exception:
+            # A connection failure may happen after MongoDB commits the update.
+            # Confirm the exact timestamp before deciding whether to delete
+            # the newly uploaded GridFS file.
+            try:
+                saved_user = db.users.find_one(
+                    {
+                        "userId": current_user_id,
+                        "faceVerification.verifiedAt": verified_at
+                    },
+                    {"_id": 1}
+                )
+                if saved_user:
+                    logger.warning(
+                        "upload_face_image: metadata update was committed "
+                        "despite an operation error; preserving GridFS file"
+                    )
+                else:
+                    db.fs.delete(file_id)
+            except Exception:
+                logger.exception(
+                    "upload_face_image: unable to confirm metadata update; "
+                    "preserving GridFS file to avoid breaking face verification"
+                )
+            raise
+
+        if result.matched_count != 1:
+            db.fs.delete(file_id)
+            raise HTTPException(
+                status_code=404,
+                detail="User profile was not found while saving face verification."
+            )
+
+        # Keep the previous reference image until the new image and user
+        # metadata have both been saved successfully.
+        try:
+            for old in db.fs.find({"filename": filename}):
+                if old._id != file_id:
+                    db.fs.delete(old._id)
+        except Exception:
+            # The new image and its metadata are already saved.
+            # Cleanup failure must not report the upload itself as failed.
+            logger.exception(
+                "upload_face_image: failed to remove an older reference image "
+                "for user %s; the new upload was saved",
+                current_user_id
+            )
+
+        logger.info(
+            f"MongoDB update result - Matched: {result.matched_count}, "
+            f"Modified: {result.modified_count}"
+        )
+
         return JSONResponse(
             status_code=200,
             content={
@@ -412,7 +642,7 @@ async def upload_face_image(
             status_code=500,
             content={
                 "status": "error",
-                "message": f"An error occurred while processing the request: {str(e)}"
+                "message": "An unexpected error occurred while processing the face image. Please try again."
             }
         )
     finally:
@@ -427,10 +657,10 @@ async def verify_face(
     userId = current_user_id
     ref_path = None
     temp_file = None
-    
+
     try:
         # Read uploaded verification image into memory (avoid disk I/O)
-        image_bytes = await file.read()
+        image_bytes = await read_bounded_image_upload(file)
 
         # Process verification image using FaceVerifier (in-memory)
         try:
@@ -563,7 +793,7 @@ async def create_attendance_session(
         # Get host info with retry
         def get_host():
             return db.users.find_one({"userId": host_id})
-            
+
         host = db.retry_operation(get_host)
         if not host or host.get("role") != "lecturer":
             return JSONResponse(
@@ -577,7 +807,7 @@ async def create_attendance_session(
                 "sessionId": session_id,
                 "status": "active"
             })
-            
+
         existing_session = db.retry_operation(check_existing_session)
         if existing_session:
             return JSONResponse(
@@ -587,7 +817,7 @@ async def create_attendance_session(
 
         # Create new session with proper timezone handling and class title
         nigeria_time = datetime.utcnow().replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=1)))
-        
+
         session = {
             "sessionId": session_id,
             "hostId": host_id,
@@ -600,7 +830,7 @@ async def create_attendance_session(
             "created_at": nigeria_time.isoformat(),
             "createdAt": nigeria_time.isoformat()  # Include both formats for compatibility
         }
-        
+
         logger.info(f"Creating new session: {session}")
 
         # Insert session with retry
@@ -609,9 +839,9 @@ async def create_attendance_session(
             if not result.inserted_id:
                 raise Exception("Failed to create attendance session")
             return result
-            
+
         result = db.retry_operation(create_session)
-        
+
         logger.info(f"Created attendance session: {session_id}")
         return JSONResponse(
             status_code=200,
@@ -642,7 +872,7 @@ async def download_attendance(session_id: str, current_user_id: str = Depends(ge
           # Validate session exists with retry
         def get_session():
             return db.sessions.find_one({"sessionId": session_id})
-            
+
         session = db.retry_operation(get_session)
         if not session:
             return JSONResponse(
@@ -663,12 +893,12 @@ async def download_attendance(session_id: str, current_user_id: str = Depends(ge
                 {"sessionId": session_id},
                 {"_id": 0}
             ).sort("created_at", 1))
-            
+
         records = db.retry_operation(get_records)
         present_count = count_present_attendance(db, session_id)
-        
+
         logger.info(f"Found {len(records)} attendance records")
-        
+
         if not records:
             return JSONResponse(
                 status_code=200,
@@ -678,25 +908,25 @@ async def download_attendance(session_id: str, current_user_id: str = Depends(ge
                     "records": []
                 }
             )
-        
+
         # Create new workbook with enhanced styling
         wb = Workbook()
         ws = wb.active
         ws.title = "Attendance"
-        
+
         # Add detailed session information
         ws.merge_cells('A1:E1')
         ws['A1'] = f"Attendance Records for Session: {session_id}"
         ws['A1'].font = Font(bold=True, size=14)
         ws['A1'].alignment = Alignment(horizontal='center')
-        
+
         # Add session metadata
         ws['A2'] = f"Host: {session.get('hostName', 'Unknown')}"
         ws['A3'] = f"Start Time: {session.get('startTime', 'N/A')}"
         ws['A4'] = f"End Time: {session.get('endTime', 'N/A')}"
         ws['A5'] = f"Total Present: {present_count}"
         ws['A6'] = f"Generated at: {datetime.now(timezone(timedelta(hours=1))).strftime('%Y-%m-%d %H:%M:%S %Z')}"
-        
+
         # Start data from row 8
         headers = ["Name", "Matric Number", "Department", "Time", "Status", "Verification Score"]
         for col, header in enumerate(headers, start=1):
@@ -705,14 +935,14 @@ async def download_attendance(session_id: str, current_user_id: str = Depends(ge
             cell.font = Font(bold=True)
             cell.alignment = Alignment(horizontal='center')
             ws.column_dimensions[cell.column_letter].width = max(15, len(header) + 2)
-        
+
         # Add records with enhanced formatting
         for row, record in enumerate(records, start=9):
             # Basic info
             ws.cell(row=row, column=1).value = record.get("name", "")
             ws.cell(row=row, column=2).value = record.get("matric", "")
             ws.cell(row=row, column=3).value = record.get("department", "")
-            
+
             # Format timestamp
             try:
                 if not record.get("timestamp"):
@@ -726,7 +956,7 @@ async def download_attendance(session_id: str, current_user_id: str = Depends(ge
             except Exception as e:
                 logger.error(f"Error formatting timestamp: {e}")
                 ws.cell(row=row, column=4).value = record.get("timestamp", "Time not available")
-            
+
             # Status and verification info
             attendance_status = record.get("attendanceStatus", "present")
             ws.cell(row=row, column=5).value = attendance_status.title()
@@ -734,7 +964,7 @@ async def download_attendance(session_id: str, current_user_id: str = Depends(ge
             if attendance_status == "present" and face_distance is not None:
                 confidence = round((1 - float(face_distance)) * 100, 2)
                 ws.cell(row=row, column=6).value = f"{confidence}%"
-            
+
             # Adjust column widths
             for col in range(1, 7):
                 cell = ws.cell(row=row, column=col)
@@ -742,26 +972,26 @@ async def download_attendance(session_id: str, current_user_id: str = Depends(ge
                 content_length = len(str(cell.value))
                 if content_length + 2 > current_width:
                     ws.column_dimensions[cell.column_letter].width = content_length + 2
-        
+
         # Create a properly formatted filename
         formatted_date = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename = f"attendance_{session_id}_{formatted_date}.xlsx"
         temp_file = os.path.join(UPLOAD_DIR, filename)
-        
+
         # Save with error handling
         try:
             wb.save(temp_file)
         except Exception as e:
             logger.error(f"Error saving Excel file: {e}")
             raise Exception("Failed to generate Excel file")
-        
+
         return FileResponse(
             temp_file,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             filename=filename,
             background=BackgroundTask(os.remove, temp_file)
         )
-    
+
     except Exception as e:
         logger.error(f"Error generating attendance report: {str(e)}")
         logger.error(traceback.format_exc())
@@ -787,9 +1017,9 @@ async def get_attendance(session_id: str, current_user_id: str = Depends(get_cur
             {"sessionId": session_id},
             {"_id": 0}  # Exclude MongoDB ID
         ).sort("created_at", 1))  # Sort by creation time
-        
+
         logger.info(f"Found {len(records)} attendance records")
-        
+
         if not records:
             logger.info(f"No records yet for session {session_id}")
             return {
@@ -800,7 +1030,7 @@ async def get_attendance(session_id: str, current_user_id: str = Depends(get_cur
                     "records": []
                 }
             }
-        
+
         # Format the timestamps for frontend display
         for record in records:
             try:
@@ -814,7 +1044,7 @@ async def get_attendance(session_id: str, current_user_id: str = Depends(get_cur
             except Exception as e:
                 logger.error(f"Error formatting timestamp for record: {e}")
                 record["formattedTime"] = record["timestamp"]
-        
+
         return {
             "status": "success",
             "data": {
@@ -823,7 +1053,7 @@ async def get_attendance(session_id: str, current_user_id: str = Depends(get_cur
                 "records": records
             }
         }
-    
+
     except Exception as e:
         logger.error(f"Error retrieving attendance records: {str(e)}")
         logger.error(traceback.format_exc())
@@ -951,7 +1181,7 @@ async def get_user_role(current_user_id: str = Depends(get_current_user_id)):
         has_face_image = db.fs.exists({"filename": f"ref_{userId}.jpg"})
         profile_picture = user.get("profilePicture") or user.get("imageUrl") or ""
         role_data = {}
-        
+
         # Get full course details if user has courses
         courses_data = []
         user_courses = user.get("courses", [])
@@ -964,12 +1194,12 @@ async def get_user_role(current_user_id: str = Depends(get_current_user_id)):
                         "code": course.get("code", ""),
                         "title": course.get("title", "")
                     })
-        
+
         if user.get("role") == "student":
             attendance_records = db.get_student_attendance(userId)
             is_registered = user.get("isRegistered", False)
             registration_complete = is_registered and has_face_image
-            
+
             role_data = {
                 "attendanceCount": sum(1 for record in attendance_records if record.get("attendanceStatus", "present") == "present"),
                 "matricNumber": user.get("matricNumber", "") or user.get("matric", ""),
@@ -1013,7 +1243,7 @@ async def get_user_role(current_user_id: str = Depends(get_current_user_id)):
                 "onboardingCompleted": user.get("onboardingCompleted", True)
             }
         )
-        
+
     except Exception as e:
         logger.error(f"Error getting user role: {str(e)}")
         logger.error(traceback.format_exc())
@@ -1107,32 +1337,25 @@ async def complete_onboarding(current_user_id: str = Depends(get_current_user_id
         )
 
 @app.get("/get-lecturer-courses")
-async def get_lecturer_courses(userId: str):
-    """Get all courses assigned to a lecturer with course details"""
+async def get_lecturer_courses(
+    current_user_id: str = Depends(get_current_user_id)
+):
+    """Get course details for the authenticated lecturer."""
     try:
-        def get_user():
-            return db.users.find_one({"userId": userId})
+        user = db.retry_operation(
+            lambda: db.users.find_one({"userId": current_user_id})
+        )
 
-        user = db.retry_operation(get_user)
         if not user:
-            return JSONResponse(
-                status_code=404,
-                content={"status": "error", "detail": "Lecturer not found"}
-            )
+            raise HTTPException(status_code=404, detail="Lecturer not found")
 
         if user.get("role") != "lecturer":
-            return JSONResponse(
-                status_code=403,
-                content={"status": "error", "detail": "User is not a lecturer"}
-            )
+            raise HTTPException(status_code=403, detail="User is not a lecturer")
 
-        course_ids = user.get("courses", [])
         courses_list = []
-        
-        # Fetch full course details for each course ID
-        for course_id in course_ids:
+
+        for course_id in user.get("courses", []):
             try:
-                # Convert string ID to ObjectId if necessary
                 obj_id = ObjectId(course_id) if isinstance(course_id, str) else course_id
                 course = db.courses.find_one({"_id": obj_id})
                 if course:
@@ -1141,10 +1364,9 @@ async def get_lecturer_courses(userId: str):
                         "title": course.get("title", ""),
                         "id": str(course.get("_id", ""))
                     })
-            except Exception as e:
-                logger.warning(f"Error fetching course {course_id}: {str(e)}")
-                continue
-        
+            except Exception:
+                logger.exception("Error fetching lecturer course")
+
         return JSONResponse(
             status_code=200,
             content={
@@ -1154,52 +1376,65 @@ async def get_lecturer_courses(userId: str):
             }
         )
 
-    except Exception as e:
-        logger.error(f"Error getting lecturer courses: {str(e)}")
-        logger.error(traceback.format_exc())
-        return JSONResponse(
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error retrieving lecturer courses")
+        raise HTTPException(
             status_code=500,
-            content={
-                "status": "error",
-                "detail": f"Error retrieving lecturer courses: {str(e)}"
-            }
+            detail="Error retrieving lecturer courses"
         )
 
 @app.post("/set-user-role")
-async def set_user_role(request: Request):
+async def set_user_role(
+    request: Request,
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
         data = await request.json()
-        userId = data.get("userId")
-        email = data.get("email")
-        name = data.get("name")
         role = data.get("role")
-        department = data.get("department")
         courses = data.get("courses", [])
-
-        # Log incoming data
-        logger.info(f"Received set-user-role request: userId={userId}, role={role}, department={department}, courses={courses}")
-
-        # Input validation
-        if not all([userId, email, name, role]):
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "error",
-                    "detail": "Missing required fields"
-                }
-            )
 
         if role not in ["lecturer", "student"]:
             return JSONResponse(
                 status_code=400,
-                content={
-                    "status": "error",
-                    "detail": "Invalid role"
-                }
+                content={"status": "error", "detail": "Invalid role"}
             )
 
-        # Check if user exists and role change is allowed
-        existing_user = db.get_user_by_id(userId)
+        if not isinstance(courses, list):
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "detail": "Courses must be a list"}
+            )
+
+        # Always verify the authenticated identity directly with Clerk.
+        clerk_profile = get_clerk_user_profile(current_user_id)
+
+        if role == "student":
+            email = clerk_profile["email"]
+            name = clerk_profile["name"]
+        else:
+            # Lecturer email may be an institutional contact address.
+            email = data.get("email")
+            name = data.get("name")
+
+            if (
+                not isinstance(email, str) or not email.strip()
+                or not isinstance(name, str) or not name.strip()
+            ):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "detail": "A valid lecturer name and email are required"
+                    }
+                )
+
+            email = email.strip()
+            name = name.strip()
+
+        existing_user = db.get_user_by_id(current_user_id)
+
         if existing_user and existing_user.get("role") != role:
             if existing_user.get("isRegistered"):
                 return JSONResponse(
@@ -1208,320 +1443,263 @@ async def set_user_role(request: Request):
                         "status": "error",
                         "detail": "Cannot change role of registered user"
                     }
-                )        # Prepare update document with role-specific fields
+                )
+
         update_doc = {
-            "userId": userId,
+            "userId": current_user_id,
             "email": email,
-            "name": name,  # Store the lecturer's name
+            "name": name,
             "role": role,
             "lastUpdated": datetime.utcnow()
         }
 
-        if department:
-            update_doc["department"] = department
-
-        # Handle courses for lecturer registration
-        if courses and isinstance(courses, list) and len(courses) > 0:
+        if role == "lecturer":
+            update_doc["department"] = data.get("department")
             update_doc["courses"] = courses
             update_doc["lastCoursesUpdate"] = datetime.utcnow()
+            update_doc["isRegistered"] = True
 
         if not existing_user:
             update_doc["registeredAt"] = datetime.utcnow()
             update_doc["onboardingCompleted"] = False
-            if role == "lecturer":
-                update_doc["isRegistered"] = True  # Lecturers are registered by default
 
-        def update_user_role():
-            return db.users.update_one(
-                {"userId": userId},
+        result = db.retry_operation(
+            lambda: db.users.update_one(
+                {"userId": current_user_id},
                 {"$set": update_doc},
                 upsert=True
             )
-        
-        result = db.retry_operation(update_user_role)
+        )
 
-        if result.modified_count > 0 or result.upserted_id:
-            # Get updated user for response
-            updated_user = db.get_user_by_id(userId)
-            
-            # Log the saved data for verification
-            logger.info(f"User {userId} registered as {role}")
-            logger.info(f"Department: {department}")
-            logger.info(f"Courses: {courses}")
-            logger.info(f"Saved user data: {updated_user}")
-            
-            # Convert datetime objects to ISO format
-            registered_at = updated_user.get("registeredAt")
-            last_updated = updated_user.get("lastUpdated")
-            last_courses_update = updated_user.get("lastCoursesUpdate")
-            
+        if result.matched_count > 0 or result.upserted_id:
+            updated_user = db.get_user_by_id(current_user_id)
+            if not updated_user:
+                raise RuntimeError("Updated user could not be retrieved")
+
             return JSONResponse(
                 status_code=200,
                 content={
                     "status": "success",
                     "message": "User role updated successfully",
                     "user": {
-                        "userId": userId,
+                        "userId": current_user_id,
                         "role": role,
                         "name": name,
                         "email": email,
-                        "department": department,
+                        "department": updated_user.get("department"),
                         "courses": updated_user.get("courses", []),
-                        "registeredAt": registered_at.isoformat() if registered_at else None,
-                        "lastUpdated": last_updated.isoformat() if last_updated else None,
-                        "lastCoursesUpdate": last_courses_update.isoformat() if last_courses_update else None
+                        "registeredAt": (
+                            updated_user["registeredAt"].isoformat()
+                            if updated_user.get("registeredAt") else None
+                        ),
+                        "lastUpdated": (
+                            updated_user["lastUpdated"].isoformat()
+                            if updated_user.get("lastUpdated") else None
+                        ),
+                        "lastCoursesUpdate": (
+                            updated_user["lastCoursesUpdate"].isoformat()
+                            if updated_user.get("lastCoursesUpdate") else None
+                        )
                     }
                 }
             )
-        else:
-            return JSONResponse(
-                status_code=500,
-                content={
-                    "status": "error",
-                    "detail": "Failed to update user role"
-                }
-            )
 
-    except Exception as e:
-        logger.error(f"Error setting user role: {str(e)}")
-        logger.error(traceback.format_exc())
         return JSONResponse(
             status_code=500,
-            content={"detail": f"Error setting user role: {str(e)}"}
+            content={"status": "error", "detail": "Failed to update user role"}
+        )
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error setting user role")
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "detail": "Error setting user role"}
         )
 
 @app.post("/initialize-user-from-google")
-async def initialize_user_from_google(request: Request):
-    """
-    Initialize a user record in MongoDB after Google OAuth signup.
-    Called immediately after Clerk authenticates the user with Google.
-    This ensures the user exists in our system from the start.
-    """
+async def initialize_user_from_google(
+    current_user_id: str = Depends(get_current_user_id)
+):
+    """Initialize a MongoDB profile using verified Clerk account details."""
     try:
-        data = await request.json()
-        userId = data.get("userId")
-        email = data.get("email")
-        name = data.get("name")
-        firstName = data.get("firstName")
-        lastName = data.get("lastName")
+        profile = get_clerk_user_profile(current_user_id)
+        now = datetime.utcnow()
 
-        # Input validation
-        if not userId or not email:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "error",
-                    "detail": "userId and email are required"
-                }
-            )
-
-        # Use provided name, or construct from firstName/lastName
-        fullName = name or f"{firstName or ''} {lastName or ''}".strip() or "User"
-
-        # Check if user already exists
-        existing_user = db.get_user_by_id(userId)
-        if existing_user:
-            logger.info(f"User {userId} already exists in MongoDB, skipping initialization")
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "status": "success",
-                    "message": "User already initialized",
-                    "user": {
-                        "userId": userId,
-                        "email": email,
-                        "name": existing_user.get("name"),
-                        "role": existing_user.get("role")
-                    }
-                }
-            )
-
-        # Create initial lightweight user record
         initial_user_doc = {
-            "userId": userId,
-            "email": email,
-            "name": fullName,
-            "createdAt": datetime.utcnow(),
-            "registeredAt": datetime.utcnow(),
-            "lastUpdated": datetime.utcnow(),
-            "signupMethod": "google",
+            **profile,
+            "createdAt": now,
+            "registeredAt": now,
+            "lastUpdated": now,
+            "signupMethod": "clerk",
             "status": "active",
-            "isRegistered": False,  # Not registered until role selection
-            "registrationSource": "google-oauth",
+            "isRegistered": False,
+            "registrationSource": "clerk-auth",
             "onboardingCompleted": False,
         }
 
-        logger.info(f"Initializing new Google user: {userId} with email: {email}")
-
-        def create_initial_user():
-            return db.users.insert_one(initial_user_doc)
-
-        result = db.retry_operation(create_initial_user)
-
-        if result.inserted_id:
-            logger.info(f"Successfully initialized user {userId} in MongoDB after Google OAuth")
-            return JSONResponse(
-                status_code=201,
-                content={
-                    "status": "success",
-                    "message": "User initialized successfully",
-                    "user": {
-                        "userId": userId,
-                        "email": email,
-                        "name": fullName,
-                        "createdAt": initial_user_doc["createdAt"].isoformat(),
-                        "signupMethod": "google"
-                    }
-                }
+        result = db.retry_operation(
+            lambda: db.users.update_one(
+                {"userId": current_user_id},
+                {"$setOnInsert": initial_user_doc},
+                upsert=True
             )
-        else:
-            return JSONResponse(
-                status_code=500,
-                content={
-                    "status": "error",
-                    "detail": "Failed to initialize user"
-                }
-            )
+        )
 
-    except Exception as e:
-        logger.error(f"Error initializing user from Google OAuth: {str(e)}")
-        logger.error(traceback.format_exc())
+        existing_user = db.get_user_by_id(current_user_id)
+        if not existing_user:
+            raise RuntimeError("User initialization could not be confirmed")
+
+        was_created = result.upserted_id is not None
+
+        return JSONResponse(
+            status_code=201 if was_created else 200,
+            content={
+                "status": "success",
+                "message": (
+                    "User initialized successfully"
+                    if was_created else "User already initialized"
+                ),
+                "user": {
+                    "userId": current_user_id,
+                    "email": existing_user.get("email"),
+                    "name": existing_user.get("name"),
+                    "role": existing_user.get("role"),
+                    "signupMethod": existing_user.get("signupMethod", "clerk")
+                }
+            }
+        )
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Error initializing Clerk user")
         return JSONResponse(
             status_code=500,
             content={
                 "status": "error",
-                "detail": f"Error initializing user: {str(e)}"
+                "detail": "Error initializing user account"
             }
         )
 
 @app.post("/end-attendance-session")
-async def end_attendance_session(request: Request):
+async def end_attendance_session(
+    request: Request,
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
         data = await request.json()
         session_id = data.get("sessionId")
         if not session_id:
-            return JSONResponse(status_code=400, content={"detail": "Missing required field: sessionId"})
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Missing required field: sessionId"}
+            )
 
-        # Get session info with retry mechanism
-        def get_session():
-            return db.sessions.find_one({"sessionId": session_id})
-        session = db.retry_operation(get_session)
-        
+        session = db.retry_operation(
+            lambda: db.sessions.find_one({"sessionId": session_id})
+        )
         if not session:
             return JSONResponse(status_code=404, content={"detail": "Session not found"})
-            
-        if session.get("status") != "active":
-            return JSONResponse(status_code=400, content={"detail": "Session is not active"})
 
-        # Get records with retry mechanism
-        def get_records():
-            return list(db.attendance.find({"sessionId": session_id}).sort("created_at", 1))
-        records = db.retry_operation(get_records)
-        
-        # Set endTime in Nigeria timezone (UTC+1)
-        nigeria_time = datetime.utcnow().replace(tzinfo=timezone.utc).astimezone(timezone(timedelta(hours=1)))
-        
-        # Update session status with retry mechanism
-        def update_session():
-            result = db.sessions.update_one(
-                {"sessionId": session_id},
-                {
-                    "$set": {
-                        "status": "completed",
-                        "isActive": False,
-                        "endTime": nigeria_time.isoformat(),
-                        "attendeeCount": len(records),
-                        "absenceFinalizationStatus": "pending",
-                        "absenceFinalizationQueuedAt": nigeria_time,
-                        "downloadUrl": f"/download-attendance/{session_id}",
-                        "lastUpdated": datetime.utcnow()
-                    }
-                }
+        if session.get("hostId") != current_user_id:
+            raise HTTPException(
+                status_code=403,
+                detail="You are not authorized to end this session"
             )
-            if result.modified_count != 1:
-                raise Exception("Failed to update session status")
-            return result
-        
-        update_result = db.retry_operation(update_session)
 
-        # Archive records with additional metadata        
-        def archive_records():
-            try:
-                updated_count = 0;
-                failures = []
-                
-                for record in records:
-                    try:
-                        update_time = datetime.utcnow().replace(tzinfo=timezone.utc)
-                        update_data = {
-                            "sessionEndTime": nigeria_time.isoformat(),
-                            "status": "completed",
-                            "lastUpdated": update_time.isoformat()
-                        }
-                        # Update each record with session completion info and retry if needed
-                        def update_record():
-                            result = db.attendance.update_one(
-                                {"_id": record["_id"]},
-                                {"$set": update_data}
-                            )
-                            if result.modified_count == 0:
-                                raise Exception(f"Failed to update record {record['_id']}")
-                            return result
-                        
-                        result = db.retry_operation(update_record)
-                        updated_count += 1
-                    except Exception as e:
-                        logger.error(f"Error updating record {record.get('_id')}: {str(e)}")
-                        failures.append(str(record.get('_id')))
-                        continue
-                
-                if failures:
-                    logger.error(f"Failed to update {len(failures)} records: {failures}")
-                    if updated_count == 0:
-                        raise Exception(f"Failed to update any records")
-                
-                return updated_count
-            except Exception as e:
-                logger.error(f"Error in archive_records: {str(e)}")
-                raise
-        
-        records_updated = db.retry_operation(archive_records)
-        logger.info(f"Successfully ended attendance session: {session_id}; absence finalization queued")
+        nigeria_time = datetime.now(timezone.utc).astimezone(
+            timezone(timedelta(hours=1))
+        )
+        end_time = nigeria_time.isoformat()
+        completion_token = str(uuid4())
+
+        # Retry-safe: this request can recognize its own successful transition.
+        result = db.retry_operation(lambda: db.sessions.update_one(
+            {
+                "sessionId": session_id,
+                "hostId": current_user_id,
+                "status": "active",
+            },
+            {
+                "$set": {
+                    "status": "completed",
+                    "completionRequestToken": completion_token,
+                    "isActive": False,
+                    "endTime": end_time,
+                    "absenceFinalizationStatus": "pending",
+                    "absenceFinalizationQueuedAt": nigeria_time,
+                    "downloadUrl": f"/download-attendance/{session_id}",
+                    "lastUpdated": datetime.now(timezone.utc).replace(tzinfo=None),
+                }
+            }
+        ))
+
+        if result.modified_count != 1:
+            # A concurrent request or scheduler may have completed it already.
+            latest = db.retry_operation(
+                lambda: db.sessions.find_one({"sessionId": session_id})
+            )
+            if not latest or latest.get("status") != "completed":
+                return JSONResponse(
+                    status_code=409,
+                    content={"detail": "Session is no longer active"}
+                )
+            if latest.get("completionRequestToken") != completion_token:
+                return JSONResponse(
+                    status_code=409,
+                    content={"detail": "Session was completed by another request"}
+                )
+            end_time = latest.get("endTime") or end_time
+
+        record_count = db.retry_operation(
+            lambda: db.attendance.count_documents({"sessionId": session_id})
+        )
+
+        logger.info(
+            "Attendance session %s completed; absence finalization queued",
+            session_id,
+        )
         return JSONResponse(
             status_code=200,
             content={
                 "status": "success",
                 "message": "Attendance session ended successfully",
                 "downloadUrl": f"/download-attendance/{session_id}",
-                "recordCount": len(records),
+                "recordCount": record_count,
                 "absenceFinalizationStatus": "pending",
-                "sessionEndTime": nigeria_time.isoformat()
+                "sessionEndTime": end_time,
             }
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Error ending attendance session: {str(e)}")
+        logger.error("Error ending attendance session: %s", str(e))
         logger.error(traceback.format_exc())
         return JSONResponse(
             status_code=500,
             content={
                 "status": "error",
-                "detail": f"Error ending attendance session: {str(e)}"
+                "detail": "Error ending attendance session"
             }
         )
 
 @app.get("/get-attendance-records")
-async def get_attendance_records(userId: str):
+async def get_attendance_records(
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
-        logger.info(f"Fetching attendance records for user: {userId}")
-        user = db.users.find_one({"userId": userId})
+        logger.info(f"Fetching attendance records for user: {current_user_id}")
+        user = db.users.find_one({"userId": current_user_id})
         if not user:
             return JSONResponse(status_code=404, content={"detail": "User not found"})
 
         if user.get("role") == "lecturer":
             # Include classTitle in the projection
             sessions = list(db.sessions.find(
-                {"hostId": userId}, 
+                {"hostId": current_user_id},
                 {
                     "_id": 0,
                     "sessionId": 1,
@@ -1554,7 +1732,7 @@ async def get_attendance_records(userId: str):
                         logger.error(f"Error formatting endTime: {e}")
             return sessions
         else:
-            records = list(db.attendance.find({"userId": userId}, {"_id": 0}).sort("created_at", -1))
+            records = list(db.attendance.find({"userId": current_user_id}, {"_id": 0}).sort("created_at", -1))
             for record in records:
                 session = db.sessions.find_one({"sessionId": record["sessionId"]})
                 if session:
@@ -1569,10 +1747,13 @@ async def get_attendance_records(userId: str):
         return JSONResponse(status_code=500, content={"detail": f"Error fetching attendance records: {str(e)}"})
 
 @app.post("/register-student")
-async def register_student(request: Request):
+async def register_student(
+    request: Request,
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
         data = await request.json()
-        user_id = data.get("userId")
+        user_id = current_user_id
         matric_number = data.get("matricNumber")
         department = data.get("department")
         level = data.get("level")
@@ -1598,15 +1779,29 @@ async def register_student(request: Request):
 
         # Check if this is an update operation
         is_update = data.get("isUpdate", False)
-        
+
         def get_existing_user():
             return db.users.find_one({"userId": user_id})
-            
+
         existing_user = db.retry_operation(get_existing_user)
-        
-        # Enhanced registration validation
-        if not is_update and existing_user:
-            if existing_user.get("isRegistered"):
+
+        # Only an account that has completed role selection as a student
+        # may register or update student information.
+        if not existing_user or existing_user.get("role") != "student":
+            raise HTTPException(
+                status_code=403,
+                detail="Select the student role before completing registration"
+            )
+
+        # Profile updates are only allowed after initial registration.
+        if is_update and not existing_user.get("isRegistered"):
+            raise HTTPException(
+                status_code=400,
+                detail="You must complete registration before updating your profile"
+            )
+
+        # Prevent duplicate initial registration.
+        if not is_update and existing_user.get("isRegistered"):
                 return JSONResponse(
                     status_code=400,
                     content={
@@ -1621,15 +1816,6 @@ async def register_student(request: Request):
                     }
                 )
 
-        if is_update and (not existing_user or not existing_user.get("isRegistered")):
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "error",
-                    "detail": "User must be registered before updating"
-                }
-            )
-
         # Prepare update document with enhanced metadata
         update_doc = {
             "userId": user_id,
@@ -1637,7 +1823,7 @@ async def register_student(request: Request):
             "updatedBy": user_id,
             "updateSource": "web"
         }
-          # Common fields for both update and registration
+        # Common fields for both update and registration
         update_doc.update({
             "lastUpdated": datetime.utcnow()
         })
@@ -1676,14 +1862,15 @@ async def register_student(request: Request):
             return db.users.update_one(
                 {"userId": user_id},
                 {"$set": update_doc},
-                upsert=True
+                upsert=False
             )
-            
+
         result = db.retry_operation(update_user)
 
-        if result.modified_count > 0 or result.upserted_id:            # Get updated user data
+        if result.matched_count > 0:
+            # Get updated user data
             updated_user = db.users.find_one({"userId": user_id})
-            
+
             # Convert datetime objects to ISO format
             registered_at = updated_user.get("registeredAt")
             last_updated = updated_user.get("lastUpdated")
@@ -1714,6 +1901,8 @@ async def register_student(request: Request):
                 }
             )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error in register_student: {str(e)}")
         logger.error(traceback.format_exc())
@@ -1721,15 +1910,18 @@ async def register_student(request: Request):
             status_code=500,
             content={
                 "status": "error",
-                "detail": f"Registration failed: {str(e)}"
+                "detail": "Registration failed. Please try again."
             }
         )
 
 @app.post("/update-lecturer-profile")
-async def update_lecturer_profile(request: Request):
+async def update_lecturer_profile(
+    request: Request,
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
         data = await request.json()
-        user_id = data.get("userId")
+        user_id = current_user_id
         name = data.get("name")
         email = data.get("email")
         department = data.get("department")
@@ -1746,9 +1938,9 @@ async def update_lecturer_profile(request: Request):
         # Get existing user
         def get_user():
             return db.users.find_one({"userId": user_id})
-        
+
         existing_user = db.retry_operation(get_user)
-        
+
         if not existing_user:
             return JSONResponse(
                 status_code=404,
@@ -1784,12 +1976,12 @@ async def update_lecturer_profile(request: Request):
                 {"userId": user_id},
                 {"$set": update_doc}
             )
-        
+
         result = db.retry_operation(update_user)
 
         if result.modified_count > 0:
             updated_user = db.users.find_one({"userId": user_id})
-            
+
             return JSONResponse(
                 status_code=200,
                 content={
@@ -1832,10 +2024,13 @@ async def update_lecturer_profile(request: Request):
         )
 
 @app.post("/update-lecturer-courses")
-async def update_lecturer_courses(request: Request):
+async def update_lecturer_courses(
+    request: Request,
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
         data = await request.json()
-        user_id = data.get("userId")
+        user_id = current_user_id
         courses = data.get("courses", [])
 
         if not user_id:
@@ -1850,9 +2045,9 @@ async def update_lecturer_courses(request: Request):
         # Get existing user
         def get_user():
             return db.users.find_one({"userId": user_id})
-        
+
         existing_user = db.retry_operation(get_user)
-        
+
         if not existing_user:
             return JSONResponse(
                 status_code=404,
@@ -1905,12 +2100,12 @@ async def update_lecturer_courses(request: Request):
                 {"userId": user_id},
                 {"$set": update_doc}
             )
-        
+
         result = db.retry_operation(update_user)
 
         if result.modified_count > 0:
             updated_user = db.users.find_one({"userId": user_id})
-            
+
             # Fetch full course details
             courses_list = []
             for course_id in updated_user.get("courses", []):
@@ -1927,7 +2122,7 @@ async def update_lecturer_courses(request: Request):
                 except Exception as e:
                     logger.warning(f"Error fetching course {course_id}: {str(e)}")
                     continue
-            
+
             return JSONResponse(
                 status_code=200,
                 content={
@@ -1987,7 +2182,10 @@ async def check_reference_image(
 
 
 @app.get("/get-session-status")
-async def get_session_status(sessionId: str):
+async def get_session_status(
+    sessionId: str,
+    current_user_id: str = Depends(get_current_user_id)
+):
     try:
         logger.info(f"Checking status for session: {sessionId}")
         # Input validation
@@ -2020,13 +2218,63 @@ async def get_session_status(sessionId: str):
                 }
             )
 
+        user = db.users.find_one({"userId": current_user_id})
+        if not user:
+            raise HTTPException(status_code=403, detail="User account not found")
+
+        is_session_host = session.get("hostId") == current_user_id
+
+        if user.get("role") == "lecturer":
+            if not is_session_host:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You are not authorized to access this session"
+                )
+
+        elif user.get("role") == "student":
+            course_code = session.get("courseCode") or session.get("code")
+            enrolled_codes = set()
+
+            from bson import ObjectId
+
+            for course_id in user.get("courses", []):
+                if not isinstance(course_id, str):
+                    continue
+
+                enrolled_codes.add(course_id.strip().casefold())
+
+                try:
+                    course = (
+                        db.courses.find_one({"_id": ObjectId(course_id)})
+                        if len(course_id) == 24 else None
+                    )
+                except Exception:
+                    course = None
+
+                if not course:
+                    course = db.courses.find_one({"code": course_id})
+
+                if course and course.get("code"):
+                    enrolled_codes.add(str(course["code"]).strip().casefold())
+
+            if (
+                not course_code
+                or str(course_code).strip().casefold() not in enrolled_codes
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="You are not enrolled in this session's course"
+                )
+        else:
+            raise HTTPException(status_code=403, detail="Invalid account role")
+
         session_status = session.get("status", "unknown")
         is_active = session_status == "active"
-        
+
         # Get time limit and created_at
         time_limit = session.get("timeLimit")
         created_at = session.get("created_at") or session.get("createdAt")
-        now_utc = datetime.utcnow()
+        now_utc = datetime.now(timezone.utc)
 
         # Calculate session expiry if time limit exists
         if is_active and time_limit is not None and created_at:
@@ -2037,18 +2285,21 @@ async def get_session_status(sessionId: str):
                 else:
                     created_at_dt = created_at
 
+                if created_at_dt.tzinfo is None:
+                    created_at_dt = created_at_dt.replace(tzinfo=timezone.utc)
+
                 # Calculate expiry time
                 expire_time = created_at_dt + timedelta(minutes=int(time_limit))
-                
+
                 # If session has expired, end it automatically
-                if now_utc >= expire_time:
+                if now_utc >= expire_time and is_session_host:
                     logger.info(f"Session {sessionId} expired by time limit")
-                    
+
                     # Update session status
                     def end_session():
                         # Get final attendance count
                         attendee_count = count_present_attendance(db, sessionId)
-                        
+
                         # Update session document
                         result = db.sessions.update_one(
                             {"sessionId": sessionId},
@@ -2065,7 +2316,7 @@ async def get_session_status(sessionId: str):
                                 }
                             }
                         )
-                        
+
                         # Update all attendance records for this session
                         db.attendance.update_many(
                             {"sessionId": sessionId},
@@ -2079,7 +2330,7 @@ async def get_session_status(sessionId: str):
                         )
 
                         return result.modified_count > 0
-                    
+
                     session_ended = db.retry_operation(end_session)
                     if session_ended:
                         is_active = False
@@ -2118,7 +2369,7 @@ async def get_session_status(sessionId: str):
         # Get attendance count for active session
         def get_attendance_count():
             return count_present_attendance(db, sessionId)
-        
+
         attendee_count = db.retry_operation(get_attendance_count)
 
         # Calculate remaining time if time limit exists
@@ -2129,7 +2380,10 @@ async def get_session_status(sessionId: str):
                     created_at_dt = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
                 else:
                     created_at_dt = created_at
-                    
+
+                if created_at_dt.tzinfo is None:
+                    created_at_dt = created_at_dt.replace(tzinfo=timezone.utc)
+
                 expire_time = created_at_dt + timedelta(minutes=int(time_limit))
                 remaining_time = int((expire_time - now_utc).total_seconds())
             except Exception as e:
@@ -2151,10 +2405,12 @@ async def get_session_status(sessionId: str):
             "downloadUrl": f"/download-attendance/{sessionId}" if attendee_count > 0 else None,
             "endedDueToTimeLimit": session.get("endedDueToTimeLimit", False)
         }
-        
+
         logger.info(f"Session status response prepared for: {sessionId}")
         return JSONResponse(status_code=200, content=response_data)
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error checking session status: {str(e)}")
         logger.error(traceback.format_exc())
@@ -2173,9 +2429,9 @@ async def check_role_selection(current_user_id: str = Depends(get_current_user_i
         # Check if user already has a role
         def get_user():
             return db.users.find_one({"userId": user_id})
-            
+
         user = db.retry_operation(get_user)
-        
+
         if not user:
             return JSONResponse(
                 status_code=200,
@@ -2193,7 +2449,7 @@ async def check_role_selection(current_user_id: str = Depends(get_current_user_i
             # For students, check if registration is complete
             is_registered = user.get("isRegistered", False)
             has_reference = db.fs.exists({"filename": f"ref_{user_id}.jpg"})
-            
+
             role_data = {
                 "isRegistered": is_registered or has_reference,
                 "hasReferenceImage": has_reference,
@@ -2208,7 +2464,7 @@ async def check_role_selection(current_user_id: str = Depends(get_current_user_i
                 "sessionsCount": sessions_count,
                 "nextStep": "home"
             }
-        
+
         return {
             "status": "success",
             "role": user.get("role"),
@@ -2337,11 +2593,11 @@ async def get_all_users(request: Request, skip: int = 0, limit: int = 10, role: 
     require_admin(request)
     try:
         query = {}
-        
+
         # Filter by role
         if role and role != "all":
             query["role"] = role
-        
+
         # Filter by search term (searches multiple fields)
         if search and search.strip():
             search_lower = search.strip().lower()
@@ -2352,27 +2608,27 @@ async def get_all_users(request: Request, skip: int = 0, limit: int = 10, role: 
                 {"department": {"$regex": search_lower, "$options": "i"}},
                 {"role": {"$regex": search_lower, "$options": "i"}},
             ]
-        
+
         def count_users():
             return db.users.count_documents(query)
-        
+
         def get_users():
             return list(db.users.find(query).skip(skip).limit(limit))
-        
+
         total = db.retry_operation(count_users)
         users_data = db.retry_operation(get_users)
-        
+
         users_list = []
         for user in users_data:
             registered_at = user.get("registeredAt")
             last_updated = user.get("lastUpdated")
-            
+
             # Convert datetime objects to ISO format strings
             if hasattr(registered_at, 'isoformat'):
                 registered_at = registered_at.isoformat()
             if hasattr(last_updated, 'isoformat'):
                 last_updated = last_updated.isoformat()
-            
+
             users_list.append({
                 "_id": str(user.get("_id", "")),
                 "userId": user.get("userId", ""),
@@ -2384,7 +2640,7 @@ async def get_all_users(request: Request, skip: int = 0, limit: int = 10, role: 
                 "registeredAt": registered_at,
                 "lastUpdated": last_updated
             })
-        
+
         return JSONResponse(
             status_code=200,
             content={
@@ -2414,7 +2670,7 @@ async def restrict_user(request: Request):
         data = await request.json()
         user_id = data.get("userId")
         restrict = data.get("restrict", True)
-        
+
         if not user_id:
             return JSONResponse(
                 status_code=400,
@@ -2423,10 +2679,10 @@ async def restrict_user(request: Request):
                     "detail": "userId is required"
                 }
             )
-        
+
         def get_user():
             return db.users.find_one({"userId": user_id})
-        
+
         user = db.retry_operation(get_user)
         if not user:
             return JSONResponse(
@@ -2436,7 +2692,7 @@ async def restrict_user(request: Request):
                     "detail": "User not found"
                 }
             )
-        
+
         def update_user():
             return db.users.update_one(
                 {"userId": user_id},
@@ -2445,12 +2701,12 @@ async def restrict_user(request: Request):
                     "lastUpdated": datetime.utcnow()
                 }}
             )
-        
+
         result = db.retry_operation(update_user)
-        
+
         action = "restricted" if restrict else "unrestricted"
         logger.info(f"User {user_id} has been {action}")
-        
+
         return JSONResponse(
             status_code=200,
             content={
@@ -2477,7 +2733,7 @@ async def delete_user(request: Request):
     try:
         data = await request.json()
         user_id = data.get("userId")
-        
+
         if not user_id:
             return JSONResponse(
                 status_code=400,
@@ -2486,10 +2742,10 @@ async def delete_user(request: Request):
                     "detail": "userId is required"
                 }
             )
-        
+
         def get_user():
             return db.users.find_one({"userId": user_id})
-        
+
         user = db.retry_operation(get_user)
         if not user:
             return JSONResponse(
@@ -2499,25 +2755,41 @@ async def delete_user(request: Request):
                     "detail": "User not found"
                 }
             )
-        
+
         # Delete user from Clerk if they have a Clerk ID
-        clerk_id = user.get("clerkId") or user_id  # Use clerkId if available, otherwise use userId
-        delete_clerk_user(clerk_id)
-        
+        clerk_id = user.get("clerkId") or user_id
+        if not delete_clerk_user(clerk_id):
+            logger.error(
+                "Aborting VMeet user deletion because Clerk deletion failed"
+            )
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "status": "error",
+                    "detail": "Could not delete the user's authentication account. No VMeet data was deleted."
+                }
+            )
+
         # Delete user from database
         def delete_user_db():
             return db.users.delete_one({"userId": user_id})
-        
+
         result = db.retry_operation(delete_user_db)
-        
-        # Also delete any face images associated with the user
+
+        # Delete all face-reference files using their actual GridFS IDs.
         try:
-            db.fs.delete({"filename": f"ref_{user_id}.jpg"})
+            face_files = list(
+                db.fs.find({"filename": f"ref_{user_id}.jpg"})
+            )
+            for face_file in face_files:
+                db.fs.delete(face_file._id)
         except Exception as e:
-            logger.warning(f"Could not delete face image for user {user_id}: {str(e)}")
-        
+            logger.warning(
+                f"Could not delete all face images for user {user_id}: {str(e)}"
+            )
+
         logger.info(f"User {user_id} has been deleted from both MongoDB and Clerk")
-        
+
         return JSONResponse(
             status_code=200,
             content={

@@ -88,43 +88,26 @@ export default function RoleSelection() {
         const token = await getToken();
         if (!token) throw new Error('Authentication token unavailable. Please sign in again.');
 
-        // First, initialize user in MongoDB if coming from Google OAuth
-        const userEmail = user.emailAddresses?.[0]?.emailAddress;
-        const userFullName = user.fullName || `${user.firstName || ''} ${user.lastName || ''}`.trim();
-        
-        if (userEmail) {
-          const initResponse = await fetch(`${BACKEND_URL}/initialize-user-from-google`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              userId: user.id,
-              email: userEmail,
-              name: userFullName,
-              firstName: user.firstName,
-              lastName: user.lastName,
-            }),
-          });
+        // Initialize the authenticated Clerk account in MongoDB.
+        // The backend retrieves identity details directly from Clerk.
+        const initResponse = await fetch(`${BACKEND_URL}/initialize-user-from-google`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
 
-          const initData = await initResponse.json();
-          if (!initResponse.ok || initData.status !== 'success') {
-            throw new Error(initData.detail || 'Could not initialize your account');
-          }
-
-          console.log('✅ User initialized in MongoDB:', initData);
+        const initData = await initResponse.json();
+        if (!initResponse.ok || initData.status !== 'success') {
+          throw new Error(initData.detail || 'Could not initialize your account');
         }
-
-        // Wait a moment to ensure database is updated
-        await new Promise(resolve => setTimeout(resolve, 500));
 
         // Now check role selection status
         const response = await fetch(`${BACKEND_URL}/check-role-selection`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${token}`,
           },
         });
         
@@ -134,7 +117,6 @@ export default function RoleSelection() {
         }
 
         const data: RoleCheckResponse = await response.json();
-        console.log('📋 Role check response:', data);
 
         // Never let a response for a previous account affect the current account.
         if (cancelled || user?.id !== currentUserId) return;
@@ -148,7 +130,6 @@ export default function RoleSelection() {
         // User has a role and data already - redirect them
         if (data.role) {
           const nextStep = data.roleData?.nextStep || 'home';
-          console.log('✅ User has role:', data.role, 'Redirecting to:', nextStep);
           // Set checking to false before redirect to ensure cleanup
           setIsCheckingData(false);
           if (nextStep === 'registration') {
@@ -238,16 +219,17 @@ export default function RoleSelection() {
   }, [lecturerFormData.department, departments]);
 
   const handleRoleSelection = async (selectedRole: Role) => {
-    if (!user?.id || !user?.emailAddresses[0]?.emailAddress) {
+    if (!user?.id) {
       setError('User information not available. Please sign in again.');
       return;
     }
 
     if (selectedRole === 'lecturer') {
+      const accountEmail = user.emailAddresses?.[0]?.emailAddress || '';
       setSelectedRole(selectedRole);
       setLecturerFormData(prev => ({
         ...prev,
-        email: user.emailAddresses[0].emailAddress,
+        email: prev.email || accountEmail,
       }));
       setLecturerStep(0);
       return;
@@ -269,18 +251,19 @@ export default function RoleSelection() {
         },
       });
 
+      if (!checkResponse.ok) {
+        const errorData = await checkResponse.json().catch(() => ({}));
+        throw new Error(errorData.detail || 'Could not verify your current account role');
+      }
+
       const checkData: RoleCheckResponse = await checkResponse.json();
-      
-      if (!checkData.needsRoleSelection && checkData.role) {
-        const currentRole = checkData.role;
-        const isChangingRole = currentRole !== selectedRole;
-        
-        if (isChangingRole) {
-          if (!confirm('You already have a role assigned. Are you sure you want to change it? This may affect your existing data.')) {
-            setLoading(false);
-            return;
-          }
-        }
+
+      if (checkData.status !== 'success') {
+        throw new Error('Could not verify your current account role');
+      }
+
+      if (checkData.role && checkData.role !== selectedRole) {
+        throw new Error('Your account already has a different role. Please contact support if you need to correct it.');
       }
 
       const response = await fetch(`${BACKEND_URL}/set-user-role`, {
@@ -290,20 +273,16 @@ export default function RoleSelection() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          userId: user.id,
-          email: user.emailAddresses[0].emailAddress,
-          name: user.fullName || user.firstName || 'Unknown',
           role: selectedRole,
         }),
       });
 
-      const data = await response.json();
-      if (data.status === "success") {
-        router.replace('/student-registration');
-      } else {
-        console.error('Failed to set user role:', data);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.status !== "success") {
         throw new Error(data.detail || 'Failed to set user role');
       }
+
+      router.replace('/student-registration');
     } catch (err) {
       console.error('Error in role selection:', err);
       setError(err instanceof Error ? err.message : 'Failed to set user role');
@@ -328,7 +307,7 @@ export default function RoleSelection() {
   };
 
   const handleLecturerSubmit = async () => {
-    if (!user?.id || !user?.emailAddresses[0]?.emailAddress) {
+    if (!user?.id) {
       setError('User information not available. Please sign in again.');
       return;
     }
@@ -353,13 +332,19 @@ export default function RoleSelection() {
         },
       });
 
+      if (!checkResponse.ok) {
+        const errorData = await checkResponse.json().catch(() => ({}));
+        throw new Error(errorData.detail || 'Could not verify your current account role');
+      }
+
       const checkData: RoleCheckResponse = await checkResponse.json();
-      
-      if (!checkData.needsRoleSelection && checkData.role && checkData.role !== 'lecturer') {
-        if (!confirm('You already have a role assigned. Are you sure you want to change it? This may affect your existing data.')) {
-          setLoading(false);
-          return;
-        }
+
+      if (checkData.status !== 'success') {
+        throw new Error('Could not verify your current account role');
+      }
+
+      if (checkData.role && checkData.role !== 'lecturer') {
+        throw new Error('Your account already has a different role. Please contact support if you need to correct it.');
       }
 
       const response = await fetch(`${BACKEND_URL}/set-user-role`, {
@@ -369,7 +354,6 @@ export default function RoleSelection() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          userId: user.id,
           email: lecturerFormData.email,
           name: lecturerFormData.name,
           role: 'lecturer',
@@ -378,14 +362,12 @@ export default function RoleSelection() {
         }),
       });
 
-      const data = await response.json();
-      if (data.status === "success") {
-        console.log('Lecturer role set successfully, redirecting to home');
-        router.replace('/home');
-      } else {
-        console.error('Failed to set lecturer role:', data);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data.status !== "success") {
         throw new Error(data.detail || 'Failed to set lecturer role');
       }
+
+      router.replace('/home');
     } catch (err) {
       console.error('Error in lecturer role selection:', err);
       setError(err instanceof Error ? err.message : 'Failed to set lecturer role');

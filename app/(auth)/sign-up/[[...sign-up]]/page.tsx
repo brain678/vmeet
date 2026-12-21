@@ -8,8 +8,7 @@ export default function SignUpPage() {
         <section className="order-1 flex min-w-0 w-full justify-center overflow-visible">
           <div className="w-full max-w-[390px] min-w-0 px-1 py-2 sm:px-3 sm:py-4">
             <SignUp
-              afterSignUpUrl="/role-selection"
-              redirectUrl="/role-selection"
+              fallbackRedirectUrl="/role-selection"
               path="/sign-up"
               routing="path"
               signInUrl="/sign-in"
@@ -28,8 +27,6 @@ export default function SignUpPage() {
                   header: 'mb-9',
                   headerTitle: 'text-center text-[24px] font-bold leading-[1.3] text-[#17121F]',
                   headerSubtitle: 'hidden',
-                  socialButtonsBlock: 'hidden',
-                  dividerRow: 'hidden',
                   formFieldLabel: 'mb-3 text-[14px] font-semibold leading-tight text-[#15121B]',
                   formFieldInput: 'h-[50px] w-full rounded-[8px] border border-[#81798B] bg-transparent px-4 text-[15px] text-[#15121B] caret-[#15121B] placeholder:text-[#81798B] shadow-none outline-none transition-colors focus:border-[#755DD9] focus:ring-2 focus:ring-[#755DD9]/20 sm:h-[52px]',
                   otpCodeFieldInput: 'h-[44px] w-[44px] rounded-[8px] border border-[#81798B] bg-transparent text-[16px] font-semibold text-[#15121B] caret-[#15121B] shadow-none outline-none focus:border-[#755DD9] focus:ring-2 focus:ring-[#755DD9]/20 sm:h-[50px] sm:w-[50px]',

@@ -18,7 +18,7 @@ import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -127,7 +127,7 @@ def cleanup_test_marks(database, session_id, user_ids):
         {"sessionId": session_id},
         {
             "$inc": {"attendeeCount": -present_test_count},
-            "$set": {"lastUpdated": datetime.utcnow()},
+            "$set": {"lastUpdated": datetime.now(timezone.utc).replace(tzinfo=None)},
         },
     )
     if update.matched_count != 1:
@@ -191,6 +191,7 @@ def main():
     payloads = [
         {
             "userId": user_id,
+            "sessionId": args.session_id,
             "courseCode": args.course_code,
             "latitude": args.latitude,
             "longitude": args.longitude,

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from pymongo import UpdateOne
@@ -27,7 +27,7 @@ def increment_session_attendee_count(database: Any, session_id: str) -> None:
         {"sessionId": session_id},
         {
             "$inc": {"attendeeCount": 1},
-            "$set": {"lastUpdated": datetime.utcnow()},
+            "$set": {"lastUpdated": datetime.now(timezone.utc).replace(tzinfo=None)},
         },
     )
 

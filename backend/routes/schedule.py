@@ -10,7 +10,7 @@ import logging
 import time
 import json
 from typing import Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from clerk_auth import get_current_user_id
 
 logger = logging.getLogger(__name__)
@@ -20,7 +20,7 @@ class ScheduleSession(BaseModel):
     courseCode: str
     scheduledDate: str  # ISO format: 2025-12-07
     scheduledTime: str  # 24-hour format: 14:30
-    timeLimit: Optional[int] = None  # in minutes
+    timeLimit: Optional[int] = Field(default=None, gt=0)  # in minutes
     description: Optional[str] = None
     latitude: Optional[float] = None  # Lecturer's location for auto-start
     longitude: Optional[float] = None  # Lecturer's location for auto-start
@@ -29,7 +29,7 @@ class ScheduleUpdate(BaseModel):
     scheduleId: str
     scheduledDate: Optional[str] = None
     scheduledTime: Optional[str] = None
-    timeLimit: Optional[int] = None
+    timeLimit: Optional[int] = Field(default=None, gt=0)
     description: Optional[str] = None
     courseCode: Optional[str] = None
 

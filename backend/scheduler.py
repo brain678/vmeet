@@ -77,7 +77,7 @@ class SessionScheduler:
             # Get all active sessions with a time limit set
             active_sessions = list(db.sessions.find({
                 "status": "active",
-                "timeLimit": {"$exists": True, "$ne": None}
+                "timeLimit": {"$exists": True, "$ne": None, "$gt": 0}
             }))
             
             if not active_sessions:
@@ -163,28 +163,10 @@ class SessionScheduler:
             # Get the sessionId field from the session document (used in attendance records)
             session_doc_id = session_data.get("sessionId", session_id_str)
             
-            # Get all attendance records for this session
-            records = list(db.attendance.find({"sessionId": session_doc_id}))
-            logger.debug(f"Found {len(records)} attendance records for session {session_id}")
-            
-            # Update each attendance record with session end details (same as manual end)
-            for record in records:
-                try:
-                    db.attendance.update_one(
-                        {"_id": record["_id"]},
-                        {
-                            "$set": {
-                                "sessionEndTime": nigeria_time.isoformat(),
-                                "sessionStatus": "completed",
-                                "autoEnded": True,  # Mark as auto-ended
-                                "lastUpdated": datetime.utcnow().isoformat()
-                            }
-                        }
-                    )
-                except Exception as e:
-                    logger.error(f"Error updating attendance record {record['_id']}: {str(e)}")
-                    continue
-            
+            # Attendance rows are updated by the shared durable finalizer
+            # only after this scheduler wins the active -> completed transition.
+            logger.debug(f"Attempting to complete session {session_id}")
+
             # Update session status to completed (atomic operation - only if still active)
             update_result = db.sessions.update_one(
                 {"_id": session_id, "status": "active"},
@@ -206,7 +188,7 @@ class SessionScheduler:
                 logger.info(
                     f"Auto-ended session {session_id}. "
                     f"Elapsed: {elapsed_minutes:.1f}min, Limit: {time_limit_minutes}min, "
-                    f"Attendance records updated: {len(records)}"
+                    "Attendance finalization queued"
                 )
                 return True
             else:

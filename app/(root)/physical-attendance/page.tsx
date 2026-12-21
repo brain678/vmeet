@@ -77,8 +77,14 @@ const PhysicalAttendancePage = () => {
   const [existingSession, setExistingSession] = useState<{sessionId: string; courseCode: string; startTime: string} | null>(null);
   const [showExistingSessionDialog, setShowExistingSessionDialog] = useState(false);
   // Student course state
-  const [studentCourses, setStudentCourses] = useState<Array<{code: string; title: string; hasActiveSession: boolean; sessionId?: string; hostId?: string}>>([]);
+  const [studentCourses, setStudentCourses] = useState<Array<{
+    code: string;
+    title: string;
+    hasActiveSession: boolean;
+    activeSessions?: Array<{sessionId: string; hostId?: string; classTitle?: string; startTime?: string}>;
+  }>>([]);
   const [selectedStudentCourse, setSelectedStudentCourse] = useState('');
+  const [selectedStudentSessionId, setSelectedStudentSessionId] = useState('');
   const [loadingStudentCourses, setLoadingStudentCourses] = useState(false);
   const [attendanceMarked, setAttendanceMarked] = useState(false);
   // Real-time attendance tracking
@@ -606,8 +612,11 @@ const PhysicalAttendancePage = () => {
 
     // Check if the selected course has an active session
     const selectedCourse = studentCourses.find(c => c.code === selectedStudentCourse);
-    if (!selectedCourse || !selectedCourse.hasActiveSession) {
-      setError('No active attendance session for this course');
+    const selectedSession = selectedCourse?.activeSessions?.find(
+      session => session.sessionId === selectedStudentSessionId
+    );
+    if (!selectedCourse || !selectedSession) {
+      setError('The selected attendance session is no longer available. Please refresh and try again.');
       return;
     }
 
@@ -626,6 +635,7 @@ const PhysicalAttendancePage = () => {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          sessionId: selectedSession.sessionId,
           courseCode: selectedStudentCourse,
           latitude: position.latitude,
           longitude: position.longitude
@@ -1565,7 +1575,9 @@ const PhysicalAttendancePage = () => {
                         <p className="ml-3 text-[#6E27AE]">Loading your courses...</p>
                       </div>
                     ) : (() => {
-                      const activeCourses = studentCourses.filter(c => c.hasActiveSession);
+                      const activeSessions = studentCourses.flatMap(course =>
+                        (course.activeSessions || []).map(session => ({course, session}))
+                      );
 
                       if (studentCourses.length === 0) {
                         return (
@@ -1578,7 +1590,7 @@ const PhysicalAttendancePage = () => {
                         );
                       }
 
-                      if (activeCourses.length === 0) {
+                      if (activeSessions.length === 0) {
                         return (
                           <div className="w-full rounded-xl border border-[#D8C5EA] bg-[#F6F0FB] p-6 text-center">
                             <p className="flex items-center justify-center gap-2 font-medium text-[#6E27AE]">
@@ -1591,16 +1603,17 @@ const PhysicalAttendancePage = () => {
 
                       return (
                         <div className="w-full space-y-4">
-                          {activeCourses.map((course) => (
+                          {activeSessions.map(({course, session}) => (
                             <div
-                              key={course.code}
+                              key={session.sessionId}
                               className={`cursor-pointer rounded-xl border-2 p-4 transition-all duration-300 sm:p-6 ${
-                                selectedStudentCourse === course.code
+                                selectedStudentSessionId === session.sessionId
                                   ? 'border-[#8437C8] bg-[#F6F0FB] shadow-sm'
                                   : 'border-[#E7DDF0] bg-white hover:border-[#B98BDC] hover:bg-[#FBF9FD]'
                               }`}
                               onClick={() => {
                                 setSelectedStudentCourse(course.code);
+                                setSelectedStudentSessionId(session.sessionId);
                                 setLoadingStudentCourses(false);
                               }}
                             >
@@ -1612,13 +1625,21 @@ const PhysicalAttendancePage = () => {
                                   <div className="mt-1 text-lg font-bold text-[#2D1A3A]">
                                     {course.title}
                                   </div>
+                                  <div className="mt-1 text-sm text-[#6E27AE]">
+                                    {session.classTitle || 'Active class session'}
+                                  </div>
+                                  {session.startTime && (
+                                    <div className="mt-1 text-xs text-gray-500">
+                                      Started: {new Date(session.startTime).toLocaleString()}
+                                    </div>
+                                  )}
                                 </div>
                                 <div className="flex items-center gap-2">
                                   <div className="h-3 w-3 animate-pulse rounded-full bg-[#0E9F4D]"></div>
                                   <span className="text-xs font-semibold uppercase text-[#0E9F4D]">Active</span>
                                 </div>
                               </div>
-                              {selectedStudentCourse === course.code && (
+                              {selectedStudentSessionId === session.sessionId && (
                                 <div className="mt-4 border-t border-[#D8C5EA] pt-4">
                                   <Button
                                     onClick={(e) => {
